@@ -6,7 +6,7 @@ import { debateHttp } from '../src/debate/http';
 import { nextQuotaDay, quotaDate, unknownResult } from '../src/debate/budget';
 import { completedDay, completedConversation, sampleCase, payloadFor, successful, editorialOptions, openingParagraphs, replyParagraphs } from './fixtures/daily';
 import { CHARACTER_IDS, type CharacterId } from '../../../src/lib/debate/characters';
-import { DAILY_DOMAINS, caseIssues, isRepeatedCase, publicDebateSchema, type DailyCase, type HumanJuryVote } from '../../../src/lib/debate/contracts';
+import { DAILY_DOMAINS, caseIssues, conversationCraftIssues, isRepeatedCase, publicDebateSchema, type DailyCase, type HumanJuryVote } from '../../../src/lib/debate/contracts';
 const newDebate = (...args: Parameters<typeof newCurrentDebate>) => ({ ...newCurrentDebate(...args), protocol: 'villa-debate-v5' });
 
 describe('continuous conversation protocol', () => {
@@ -420,5 +420,25 @@ describe('daily debate protocol', () => {
     const recNotReady = await put('/v1/debates/2026-09-20/recommendation', { recommended: true });
     expect(recNotReady?.status).toBe(409);
     expect(await recNotReady!.json()).toMatchObject({ error: { code: 'not_ready', message: 'Recommendations open once the debate is complete.' } });
+  });
+  it('flags robotic named openers, stock clichés and adjacent/self echoes without blocking crisp turns', () => {
+    const prior = [
+      { author: 'A' as const, body: 'Waiting for a repair verdict wastes days Fiona needs for her portrait commissions.' },
+      { author: 'B' as const, body: 'Dragging out a repair verdict wastes days Fiona needs for her portrait commissions.' },
+    ];
+    expect(conversationCraftIssues('Dima wants to protect the club album, but honesty matters more.', [], 'E')).toEqual(['conversation_opener_template']);
+    expect(conversationCraftIssues('Focusing on the glass sounds neat, but who maintains it when the excitement fades?', [], 'D')).toEqual(['conversation_cliche']);
+    expect(conversationCraftIssues('Waiting on a repair verdict wastes days Fiona needs for her portrait commissions.', prior.slice(0, 1), 'C')).toEqual(['conversation_echo']);
+    expect(conversationCraftIssues('Waiting for a repair verdict wastes days Fiona needs for her portrait commissions.', prior, 'A')).toEqual(['conversation_echo']);
+    expect(conversationCraftIssues('An hour at the repair shop is courtesy, not a cover-up.', prior, 'F')).toEqual([]);
+    expect(conversationCraftIssues('What about singers?', prior, 'C')).toEqual([]);
+
+    const full = completedConversation();
+    const day = { ...full, posts: full.posts.slice(0, 1), summary: null, phase: 'conversation' as const, status: 'replies' as const, attempts: {} };
+    const task = nextDailyTask(day, [])!;
+    const rejected = applyDailyResult(day, task, successful({ ...payloadFor(day, task) as object, body: 'Ama wants to open the garden early, but that misses the point.' }), [], 10_000);
+    expect(rejected.accepted).toBe(false);
+    expect(rejected.issues).toContain('conversation_opener_template');
+    expect(nextDailyTask(rejected.day, [])!.prompt.system).toContain('Do not begin with a neighbour’s name');
   });
 });

@@ -102,12 +102,20 @@ function parseJsonObject(value: unknown): { ok: true; payload: Record<string, un
       .replace(/^<think>[\s\S]*?<\/think>\s*/i, '')
       .replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1')
       .trim();
-    try {
-      const parsed: unknown = JSON.parse(cleaned);
-      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return { ok: true, payload: parsed as Record<string, unknown>, text: value };
-      }
-    } catch { /* fall through */ }
+    const candidates = [cleaned];
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start >= 0 && end > start && (start > 0 || end < cleaned.length - 1)) {
+      candidates.push(cleaned.slice(start, end + 1));
+    }
+    for (const candidate of candidates) {
+      try {
+        const parsed: unknown = JSON.parse(candidate);
+        if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return { ok: true, payload: parsed as Record<string, unknown>, text: value };
+        }
+      } catch { /* try next candidate */ }
+    }
     return { ok: false, text: value || null };
   }
   if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
@@ -217,12 +225,11 @@ async function runWorkersAILab(input: {
   const maxTokens = Math.min(input.prompt.maxOutputTokens ?? 1024, 1024);
   const request = {
     messages: [
-      { role: 'system', content: input.prompt.system },
+      { role: 'system', content: `${input.prompt.system}\nOutput JSON Schema: ${JSON.stringify(input.prompt.jsonSchema)}` },
       { role: 'user', content: `${input.prompt.user}\n/no_think` },
     ],
     max_tokens: maxTokens,
     temperature: 1,
-    response_format: { type: 'json_schema', json_schema: input.prompt.jsonSchema },
   };
   try {
     const raw = (await raceDeadline(

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { CHARACTERS, CHARACTER_IDS, CHARACTER_VERSION, type CharacterId } from '../../../../src/lib/debate/characters';
-import { DAILY_PROTOCOL, CONVERSATION_TURNS, isConversation, conversationTurnSchema, conversationPostIssues, candidateCasesSchema, debateCaseSchema, caseIssues, countWords, dailyPostSchema, digestSchema, editorialSchema, openingSchema,
+import { DAILY_PROTOCOL, CONVERSATION_TURNS, isConversation, conversationTurnSchema, conversationPostIssues, conversationCraftIssues, candidateCasesSchema, debateCaseSchema, caseIssues, countWords, dailyPostSchema, digestSchema, editorialSchema, openingSchema,
   postIssues, quoteChoices, characterSchema, publicDebateSchema, replySchema, summarySchema, highlightSelectionSchema, type DailyCase, type DailyPost, type DebateSummary, type PublicDebate } from '../../../../src/lib/debate/contracts';
 import type { GeminiModel, GeminiPrompt, GeminiResult } from '../providers/gemini';
 import { dailyBrief, dailyOpening, dailyReply, digestPrompt, draftPrompt, editPrompt, conversationPrompt, highlightsPrompt } from './daily-prompts';
@@ -95,6 +95,9 @@ const corrections: Record<string, string> = {
   conversation_length: 'Rewrite this contribution into 6–25 words, at most 260 characters. A short question or answer is enough.',
   conversation_paragraph: 'Use one paragraph with no line breaks.',
   conversation_reference: 'Use 0 only for the first contribution. Otherwise select an existing earlier turn by someone else.',
+  conversation_opener_template: 'Do not begin with a neighbour’s name followed by wants/says/worries/claims. Jump straight into your concrete point.',
+  conversation_cliche: 'Remove stock templates like "sounds neat/fair, but" or profile catchphrases like "excitement fades".',
+  conversation_echo: 'Your contribution repeats the previous turn or your earlier turn too closely. Add a distinct consequence, objection or proposal.',
 };
 export function nextDailyTask(day: DailyRecord, history: readonly DailyCase[]): DailyTask | null {
   const task = planDailyTask(day, history);
@@ -164,7 +167,7 @@ function validatePayload(day: DailyRecord, task: DailyTask, payload: unknown, hi
   if (task.kind === 'turn') {
     const p = conversationTurnSchema.safeParse(payload);
     if (!p.success || !day.case) return ['conversation_schema'];
-    const issues = conversationPostIssues(p.data, day.case);
+    const issues = [...conversationPostIssues(p.data, day.case), ...conversationCraftIssues(p.data.body, day.posts, task.author)];
     const target = day.posts[p.data.replyToIndex - 1];
     if (day.posts.length ? !target || target.author === task.author : p.data.replyToIndex !== 0) issues.push('conversation_reference');
     return issues;

@@ -18,6 +18,17 @@ export const replyParagraphs = [
   'You want reliable hours, and so do I. But rotating the best slots every month still leaves some residents waiting weeks for a quiet visit.',
   'I would keep a little quiet time every day instead. Singers would get shorter sessions, which seems a fair price for daily access.'
 ];
+const conversationBodies = [
+  'I would keep a quiet hour every day. That gives people a reliable visit, though singers would have to accept shorter sessions.',
+  'Shortening rehearsals every evening still squeezes the choir right after a heavy shift. Give them two full nights a week instead.',
+  'Two choir nights work only if the timetable stays fixed for a whole month so quiet visitors know when to arrive.',
+  'A fixed monthly calendar still leaves night-shift technicians stuck with whichever slot falls during sleep hours.',
+  'Let residents vote on the monthly grid rather than letting council officers assign quiet and singing blocks behind closed doors.',
+  'Putting every schedule tweak to a ballot turns neighbourly compromise into campaigning. Rotate the prime slot between shifts instead.',
+  'A shift rotation still needs clear maintenance windows written in, or both groups end up crowding the planters.',
+  'Split the evening cleanly into forty minutes for music and forty for silence, then let people pick what fits.',
+  'Publish a four-week schedule with two choir nights, daily quiet blocks and posted maintenance times so nobody guesses.',
+];
 export function payloadFor(day: DailyRecord, task: DailyTask): unknown {
   if (task.kind === 'draft') return {candidates:[sampleCase,sampleCase,sampleCase]};
   if (task.kind === 'edit') return { publish: true, reasons: [], decisiveConstraint: sampleCase.facts[0], viableResponses: editorialOptions, case: sampleCase };
@@ -26,7 +37,7 @@ export function payloadFor(day: DailyRecord, task: DailyTask): unknown {
     disagreements: [{ text: `${character(day.posts[0]!.author).name.split(' ')[0]} favours predictable access, while ${character(day.posts[1]!.author).name.split(' ')[0]} favours accommodating changing shifts.`, posts: [day.posts[0]!.id,day.posts[1]!.id] }], sharedGround: 'The garden should remain a shared resource.' };
   if (task.kind === 'turn') return { theirPoint: day.posts.length ? 'They propose a daily quiet hour, accepting shorter singing sessions.' : 'There is no earlier contribution.',
     newPoint: 'Keep a quiet period every day instead of rotating whole weeks.',
-    replyToIndex: day.posts.length, body: 'I would keep a quiet hour every day. That gives people a reliable visit, though singers would have to accept shorter sessions.',
+    replyToIndex: day.posts.length, body: conversationBodies[day.posts.length % conversationBodies.length]!,
     position: 'Keep a quiet hour every day.', factsUsed: [1, 2] };
   return { paragraphs: task.kind === 'reply' ? replyParagraphs : openingParagraphs, position: 'Publish a predictable timetable and review who can use it.', factsUsed: [1,2], ...(task.kind === 'reply' ? { quoteIndex: 1, engagement: 'agree_and_extend' } : {}) };
 }

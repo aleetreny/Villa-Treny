@@ -345,10 +345,9 @@ describe('the Lab', () => {
     expect(aiRun).toHaveBeenCalledWith(QWEN_LAB_MODEL, expect.objectContaining({
       max_tokens: 1024, temperature: 1,
       messages: [
-        { role: 'system', content: prompt.system },
+        { role: 'system', content: `${prompt.system}\nOutput JSON Schema: ${JSON.stringify(prompt.jsonSchema)}` },
         { role: 'user', content: prompt.user + '\n/no_think' },
       ],
-      response_format: { type: 'json_schema', json_schema: prompt.jsonSchema },
     }));
 
     expect((await runLabModel({ env: { ...env, GROQ_API_KEY: '' }, model: GROQ_LAB_MODEL, prompt })).code).toBe('missing_key');

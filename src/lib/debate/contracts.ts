@@ -141,6 +141,40 @@ export function conversationPostIssues(value: Pick<DailyPost, 'body' | 'factsUse
   if (new Set(value.factsUsed).size !== value.factsUsed.length || value.factsUsed.some(id => id > debate.facts.length)) issues.push('invalid_fact_reference');
   return issues;
 }
+const ROBOTIC_OPENER_RX = /^(?:Ama|Bex|Cato|Dima|Edda|Ferran)(?:'s)?\s+(?:wants|says|claims|worries|argues|asks|notes|praises|prefers|acts|thinks|believes|feels|insists|suggests|proposes)\b/i;
+const CONVERSATION_SLOP_RXS = [
+  /sounds?\s+(?:neat|good|great|nice|fair),?\s+but/i,
+  /excitement\s+fades/i,
+  /talk\s+it\s+out/i,
+];
+/** Generation-time craft checks backed by the Dec 2026 multi-format benchmark.
+ * Kept separate from conversationPostIssues so historical archive verification stays exact. */
+export function conversationCraftIssues(
+  body: string,
+  priorPosts: ReadonlyArray<Pick<DailyPost, 'author' | 'body'>>,
+  author: DailyPost['author'] | null,
+): string[] {
+  const trimmed = body.trim();
+  const issues: string[] = [];
+  if (ROBOTIC_OPENER_RX.test(trimmed)) issues.push('conversation_opener_template');
+  if (CONVERSATION_SLOP_RXS.some(rx => rx.test(trimmed))) issues.push('conversation_cliche');
+  const current = salientTokens(trimmed);
+  if (current.size >= 4) {
+    const prev = priorPosts.at(-1);
+    if (prev) {
+      const prevTokens = salientTokens(prev.body);
+      if (prevTokens.size >= 4 && tokenOverlap(current, prevTokens) >= 0.6) issues.push('conversation_echo');
+    }
+    if (author && !issues.includes('conversation_echo')) {
+      const priorSelf = priorPosts.find(p => p.author === author);
+      if (priorSelf) {
+        const selfTokens = salientTokens(priorSelf.body);
+        if (selfTokens.size >= 4 && tokenOverlap(current, selfTokens) >= 0.6) issues.push('conversation_echo');
+      }
+    }
+  }
+  return issues;
+}
 
 /** Quotes are selected, never reconstructed by a language model. */
 export function quoteChoices(body: string): string[] {
