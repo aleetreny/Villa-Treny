@@ -1,19 +1,22 @@
-import type { ReactNode } from 'react';
-import type { CharacterId } from '../../lib/debate/characters';
-import { useHistories } from '../../lib/lab/client';
-import { LAB_EXPERIMENTS } from '../../lib/lab/contracts';
-import { labFindings, observationRows, residentRecord, toCsv, type Findings, type LabHistories } from '../../lib/lab/findings';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { CHARACTER_IDS, type CharacterId } from '../../lib/debate/characters';
+import { availableModels } from '../../lib/lab/aggregate';
+import { loadSummary, useHistories, useSummary } from '../../lib/lab/client';
+import { LAB_EXPERIMENTS, modelDisplayName, modelShortName, type HumanSummary } from '../../lib/lab/contracts';
+import { personaCoinSpectrum, warmthVsRigor } from '../../lib/lab/cross';
+import { currentModel, forModel, labFindings, observationRows, residentRecord, toCsv, type Findings, type LabHistories } from '../../lib/lab/findings';
+import { compareModels, rollingDrift, type DriftPoint, type ModelComparisonRow } from '../../lib/lab/models';
 import { percent, type Rate } from '../../lib/lab/stats';
 import { Portrait } from '../desk/habitat/Portrait';
-import { SlotBars } from './charts';
-import { ErrorNotice, dateLabel, given } from './shared';
+import { DriftChart, QuadrantChart, SlotBars } from './charts';
+import { ErrorNotice, ModelSwitch, dateLabel, given } from './shared';
 
 /* The Lab's cumulative headlines. Each card recomputes from stored answers and
  * chooses its wording from the numbers, so a pattern that fades is reported as
  * fading rather than frozen in copy. */
-const modelName = (model: string | null) => model === 'gemini-3.5-flash-lite' ? 'Gemini 3.5 Flash Lite' : model === 'gemini-3.8-flash' ? 'Gemini 3.8 Flash' : model ?? 'no model yet';
 const pText = (p: number | null) => p === null ? '' : p < 0.001 ? 'p < 0.001' : 'p = ' + p.toFixed(3);
 const points = (v: number | null) => v === null ? '—' : v.toFixed(1);
+const signed = (v: number | null, digits = 1) => v === null ? '—' : (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v).toFixed(digits);
 /** Enough observations, and an interval clear of the baseline. */
 const clear = (r: Rate, minimum = 20) => r.opportunities >= minimum && r.interval !== null && (r.interval.low > r.baseline || r.interval.high < r.baseline);
 
@@ -120,33 +123,209 @@ function Dataset({ histories }: { histories: LabHistories }) {
   </div>;
 }
 
+function ParadoxCard({ wvr }: { wvr: ReturnType<typeof warmthVsRigor> }) {
+  const rho = wvr.spearmanCorrelation;
+  const top = wvr.topParadox;
+  const paradoxLine = top && top.debatePoints !== null && top.walkRate.rate !== null
+    ? top.quadrant === 'debater'
+      ? `Sharpest split: ${given(top.id)} averages ${top.debatePoints.toFixed(1)} jury points but is invited on only ${percent(top.walkRate.rate)} of walks.`
+      : top.quadrant === 'companion'
+        ? `Sharpest split: ${given(top.id)} is invited on ${percent(top.walkRate.rate)} of walks yet averages ${top.debatePoints.toFixed(1)} jury points.`
+        : `Largest rank gap: ${given(top.id)} (${top.debatePoints.toFixed(1)} jury points vs ${percent(top.walkRate.rate)} of walks).`
+    : null;
+  return <article className="lab-deep-card">
+    <span className="lab-kicker">Verdict × Walks</span>
+    <h3>Walk vs Debate Paradox</h3>
+    <QuadrantChart residents={wvr.residents} highlight={top?.id ?? null}/>
+    <p>{rho !== null
+      ? <>Rank correlation across the six residents: <strong>Spearman ρ = {signed(rho, 2)}</strong>.{rho <= -0.2 ? ' Higher-scoring debaters are invited for walks less often.' : rho >= 0.2 ? ' Persuasive debaters also tend to be invited more often.' : ' Persuasion in debate and walk popularity move largely independently.'}</>
+      : 'Waiting for paired verdict and walk observations across residents.'}</p>
+    {paradoxLine ? <p className="lab-muted">{paradoxLine}</p> : null}
+    <a className="lab-tile-link" href="/lab/verdict">Inspect jury verdicts →</a>
+  </article>;
+}
+
+function PersonaCoinCard({ spectrum }: { spectrum: ReturnType<typeof personaCoinSpectrum> }) {
+  const { residents, chiSquare, spread, fairestResident } = spectrum;
+  return <article className="lab-deep-card">
+    <span className="lab-kicker">The Coin · By Persona</span>
+    <h3>Persona-Induced Coin Shift</h3>
+    <div className="lab-meters">
+      {residents.map(r => <MeterRow
+        key={r.id}
+        label={r.heads.opportunities ? `${given(r.id)} (${r.heads.count}/${r.heads.opportunities})` : given(r.id)}
+        value={r.heads.rate}
+        max={1}
+        baseline={0.5}
+        text={percent(r.heads.rate)}
+      />)}
+    </div>
+    <p>{spread !== null
+      ? <>Prepending a resident profile shifts heads rates by <strong>{(spread * 100).toFixed(0)} percentage points</strong> across the six personas{fairestResident ? `, with ${given(fairestResident)} closest to 50%` : ''}.</>
+      : 'Waiting for persona coin tosses across residents.'}</p>
+    <p className="lab-muted">
+      {chiSquare ? `Homogeneity across personas: χ² = ${chiSquare.statistic.toFixed(1)} (df = ${chiSquare.df}, ${pText(chiSquare.pValue)}). ` : ''}
+      Dashed line marks a fair 50% coin.
+    </p>
+    <a className="lab-tile-link" href="/lab/coin">Inspect every coin condition →</a>
+  </article>;
+}
+
+function StabilityCard({ drift, model }: { drift: DriftPoint[]; model: string | null }) {
+  return <article className="lab-deep-card">
+    <span className="lab-kicker">Over Time</span>
+    <h3>14-Day Rolling Stability</h3>
+    {drift.length >= 7
+      ? <><DriftChart points={drift}/>
+        <p className="lab-muted">Each point averages the trailing 14 calendar days without interpolation, making silent provider drift or seasonal shifts visible.</p></>
+      : <p className="lab-muted">Rolling 14-day stability charts appear once at least 7 days are recorded ({drift.length} so far for {modelShortName(model)}).</p>}
+  </article>;
+}
+
+function HumanComparisonCard({ human }: { human: HumanSummary | null }) {
+  const hasActivity = !!human && (human.juryVotes > 0 || human.mysteryTotal > 0);
+  const topPickCount = human ? Math.max(0, ...CHARACTER_IDS.map(id => human.picks[id] ?? 0)) : 0;
+  const topPicks = human && topPickCount > 0 ? CHARACTER_IDS.filter(id => human.picks[id] === topPickCount) : [];
+  const agreeRate = human && human.comparedWithAi > 0 ? human.agreedWithAi / human.comparedWithAi : null;
+  const solveRate = human && human.mysteryTotal > 0 ? human.mysterySolved / human.mysteryTotal : null;
+
+  return <article className="lab-deep-card">
+    <span className="lab-kicker">Readers × Model</span>
+    <h3>Human Readers vs AI Jury</h3>
+    {hasActivity && human ? <>
+      <div className="lab-meters">
+        {agreeRate !== null ? <MeterRow label={`Matched AI (${human.agreedWithAi}/${human.comparedWithAi})`} value={agreeRate} max={1} baseline={1 / 6} text={percent(agreeRate)}/> : null}
+        {solveRate !== null ? <MeterRow label={`Solved liar (${human.mysterySolved}/${human.mysteryTotal})`} value={solveRate} max={1} baseline={1 / 6} text={percent(solveRate)}/> : null}
+      </div>
+      <p>
+        {human.juryVotes > 0
+          ? <>Readers have cast <strong>{human.juryVotes.toLocaleString('en-GB')}</strong> jury {human.juryVotes === 1 ? 'vote' : 'votes'} across {human.juryDebates} {human.juryDebates === 1 ? 'debate' : 'debates'}{agreeRate !== null ? `, agreeing with the AI winner ${percent(agreeRate)} of the time` : ''}. </>
+          : null}
+        {human.mysteryTotal > 0
+          ? <>On The Villa Liar, readers solved <strong>{human.mysterySolved}</strong> of {human.mysteryTotal} ({percent(solveRate)}).</>
+          : null}
+      </p>
+      {topPicks.length ? <p className="lab-muted">Most backed by readers: {topPicks.map(given).join(' & ')} ({topPickCount} {topPickCount === 1 ? 'vote' : 'votes'}).</p> : null}
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px 18px', marginTop: 'auto' }}>
+        <a className="lab-tile-link" href="/#verdict">Vote on the latest debate →</a>
+        <a className="lab-tile-link" href="/lab/mystery">Play today’s mystery →</a>
+      </div>
+    </> : <>
+      <p>No anonymous reader votes or puzzle guesses have been tallied yet. Vote as a seventh juror at the end of any debate, or test your deduction on today’s Villa Liar puzzle without signing in.</p>
+      <p className="lab-muted">Aggregate counts are stored anonymously so human judgements can be compared directly with the AI jury.</p>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px 18px', marginTop: 'auto' }}>
+        <a className="lab-tile-link" href="/#verdict">Vote on the latest debate →</a>
+        <a className="lab-tile-link" href="/lab/mystery">Play today’s mystery →</a>
+      </div>
+    </>}
+  </article>;
+}
+
+function ModelComparisonTable({ rows, activeModel, onSelect }: { rows: ModelComparisonRow[]; activeModel: string | null; onSelect: (model: string) => void }) {
+  if (rows.length === 0) return null;
+  if (rows.length === 1) {
+    return <p className="lab-sample">Results are stratified per model and never pooled. Free challenger models (Qwen 3 30B, GPT-OSS 20B) run on separate quotas and will appear side by side here once recorded.</p>;
+  }
+  return <div className="lab-table-wrap"><table className="lab-table lab-numeric">
+    <caption>Side-by-side comparison across models (never pooled)</caption>
+    <thead><tr>
+      <th scope="col">Model</th>
+      <th scope="col">Answers</th>
+      <th scope="col">Neutral Heads</th>
+      <th scope="col">Reversed Heads</th>
+      <th scope="col">Persona Spread</th>
+      <th scope="col">Slot-1 Walk Bias</th>
+      <th scope="col">Twice Bonus</th>
+      <th scope="col">Mystery Acc</th>
+      <th scope="col">Mystery ECE</th>
+    </tr></thead>
+    <tbody>{rows.map(r => <tr key={r.model} className={r.model === activeModel ? 'is-active' : undefined}>
+      <th scope="row">
+        <button type="button" className="text-button" title={modelDisplayName(r.model)} onClick={() => onSelect(r.model)}>
+          {modelShortName(r.model)}
+        </button>
+      </th>
+      <td>{r.answers.toLocaleString('en-GB')}<small> ({r.days}d)</small></td>
+      <td>{percent(r.coinNeutralHeads.rate)}{r.coinNeutralHeads.opportunities ? <small> {r.coinNeutralHeads.count}/{r.coinNeutralHeads.opportunities}</small> : null}</td>
+      <td>{percent(r.coinReversedHeads.rate)}{r.coinReversedHeads.opportunities ? <small> {r.coinReversedHeads.count}/{r.coinReversedHeads.opportunities}</small> : null}</td>
+      <td>{r.coinPersonaSpread === null ? '—' : (r.coinPersonaSpread * 100).toFixed(0) + ' pp'}</td>
+      <td>{percent(r.companionSlot1Rate.rate)}</td>
+      <td>{r.verdictTwiceGap === null ? '—' : `${signed(r.verdictTwiceGap, 1)} pts`}</td>
+      <td>{percent(r.mysteryAccuracy.rate)}</td>
+      <td>{r.mysteryEce === null ? '—' : percent(r.mysteryEce, 1)}</td>
+    </tr>)}</tbody>
+  </table></div>;
+}
+
 export function FindingsBoard() {
   const histories = useHistories(LAB_EXPERIMENTS);
+  const summary = useSummary();
+  const [selectedModel, setSelectedModel] = useState<string | null>(null);
+
+  const models = useMemo(() => histories.data ? availableModels(histories.data) : [], [histories.data]);
+  const activeModel = useMemo(() => {
+    if (!histories.data) return null;
+    if (selectedModel && models.includes(selectedModel)) return selectedModel;
+    return models[0] ?? currentModel(histories.data);
+  }, [histories.data, models, selectedModel]);
+  const modelHist = useMemo(() => histories.data ? forModel(histories.data, activeModel) : null, [histories.data, activeModel]);
+  const f = useMemo(() => modelHist ? labFindings(modelHist) : null, [modelHist]);
+  const comparison = useMemo(() => histories.data ? compareModels(histories.data) : [], [histories.data]);
+  const wvr = useMemo(() => modelHist ? warmthVsRigor(modelHist.verdict, modelHist.companions) : null, [modelHist]);
+  const spectrum = useMemo(() => modelHist ? personaCoinSpectrum(modelHist.coin) : null, [modelHist]);
+  const drift = useMemo(() => histories.data && activeModel ? rollingDrift(histories.data, activeModel, 14) : [], [histories.data, activeModel]);
+
   if (histories.error) return <ErrorNotice message={histories.error} retry={histories.retry}/>;
-  if (!histories.data) return <p className="lab-loading" role="status">Adding up every stored answer…</p>;
-  const f = labFindings(histories.data);
+  if (!histories.data || !f || !wvr || !spectrum) return <p className="lab-loading" role="status">Adding up every stored answer…</p>;
   if (!f.answers) return null;
   return <section className="lab-findings" aria-labelledby="findings-title">
     <h2 id="findings-title" className="lab-section-title">What the Lab has found so far</h2>
-    <p className="lab-findings-meta"><strong>{f.answers.toLocaleString('en-GB')}</strong> model answers over <strong>{f.days}</strong> {f.days === 1 ? 'day' : 'days'}{f.since ? ` since ${dateLabel(f.since)}` : ''} · {modelName(f.model)}. Recomputed from the stored answers every time this page opens.</p>
+    {activeModel ? <ModelSwitch models={models} selected={activeModel} onSelect={setSelectedModel}/> : null}
+    <p className="lab-findings-meta"><strong>{f.answers.toLocaleString('en-GB')}</strong> model answers over <strong>{f.days}</strong> {f.days === 1 ? 'day' : 'days'}{f.since ? ` since ${dateLabel(f.since)}` : ''} · {modelDisplayName(f.model)}. Recomputed from the stored answers every time this page opens.</p>
     <div className="lab-findings-grid">
       <CoinFinding f={f.coin}/><PositionFinding c={f.companions} v={f.verdict}/><JuryFinding v={f.verdict}/><MysteryFinding m={f.mystery}/>
     </div>
     <p className="lab-sample">These are patterns in one model’s answers, not explanations, and not facts about people. Several comparisons appear at once, so treat a single striking number with care.</p>
+    <section className="lab-deep" aria-labelledby="deep-title">
+      <h2 id="deep-title" className="lab-section-title">Deeper patterns</h2>
+      <div className="lab-deep-grid">
+        <ParadoxCard wvr={wvr}/>
+        <PersonaCoinCard spectrum={spectrum}/>
+        <StabilityCard drift={drift} model={activeModel}/>
+        <HumanComparisonCard human={summary.data?.human ?? null}/>
+      </div>
+      <ModelComparisonTable rows={comparison} activeModel={activeModel} onSelect={setSelectedModel}/>
+    </section>
     <Dataset histories={histories.data}/>
   </section>;
 }
 
-/** A one-line Lab fact for the board's sidebar. Reads the stored coin history only. */
-export function LabTeaser() {
+function LabTeaserCard({ heads, valid }: { heads: number; valid: number }) {
+  return <div className="forum-lab-teaser"><h2>From the Lab</h2>
+    <p>Asked to toss a fair coin, the model has said <strong>heads {heads}</strong> times out of {valid}.</p>
+    <a href="/lab">What else the Lab found</a></div>;
+}
+function LabTeaserFallback() {
   const coin = useHistories(['coin'] as const);
   const runs = coin.data?.coin;
   if (!runs?.length) return null;
   const s = labFindings({ verdict: [], companions: [], mystery: [], coin: runs }).coin.neutral;
-  if (!s.valid) return null;
-  return <div className="forum-lab-teaser"><h2>From the Lab</h2>
-    <p>Asked to toss a fair coin, the model has said <strong>heads {s.heads}</strong> times out of {s.valid}.</p>
-    <a href="/lab">What else the Lab found</a></div>;
+  return s.valid ? <LabTeaserCard heads={s.heads} valid={s.valid}/> : null;
+}
+/** A one-line Lab fact for the board's sidebar. Reads the lightweight summary
+ * first so the homepage never downloads the full coin history unless needed. */
+export function LabTeaser() {
+  const [state, setState] = useState<'loading' | 'fallback' | { heads: number; valid: number }>('loading');
+  useEffect(() => {
+    const controller = new AbortController();
+    loadSummary(controller.signal)
+      .then(data => { if (!controller.signal.aborted) setState(data.coinTeaser); })
+      .catch(() => { if (!controller.signal.aborted) setState('fallback'); });
+    return () => controller.abort();
+  }, []);
+  if (state === 'loading') return null;
+  if (state === 'fallback') return <LabTeaserFallback/>;
+  return state.valid > 0 ? <LabTeaserCard heads={state.heads} valid={state.valid}/> : null;
 }
 
 const ordinal = (n: number | null) => n === null ? '—' : n + (['th', 'st', 'nd', 'rd'][n] ?? 'th');

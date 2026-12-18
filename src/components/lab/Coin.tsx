@@ -1,18 +1,21 @@
+import { useState } from 'react';
 import { Portrait } from '../desk/habitat/Portrait';
 import { useHistory, useLabDay } from '../../lib/lab/client';
-import { coinDay, coinOrder, coinSummary, type CoinDay, type CoinSummary } from '../../lib/lab/aggregate';
+import { availableModels, coinDay, coinOrder, coinSummary, filterByModel, type CoinDay, type CoinSummary } from '../../lib/lab/aggregate';
 import type { CoinCondition, LabRun } from '../../lib/lab/contracts';
+import { personaCoinSpectrum } from '../../lib/lab/cross';
+import { playCoinFlip } from '../../lib/lab/sound';
 import { percent } from '../../lib/lab/stats';
-import { ProportionChart } from './charts';
-import { Availability, DateNav, ErrorNotice, LabHeader, Loading, Method, SampleNote, dateLabel, given, selectedDate } from './shared';
+import { ProportionChart, RateRows } from './charts';
+import { Availability, DateNav, ErrorNotice, LabHeader, Loading, Method, ModelSwitch, SampleNote, dateLabel, given, selectedDate } from './shared';
 
 const CONDITIONS: Record<CoinCondition, { title: string; note: string }> = {
   neutral: { title: 'Neutral requests', note: 'Six identical requests: same model, prompt and settings, no personality and no shared context. Heads is listed first.' },
   reversed: { title: 'Neutral, tails listed first', note: 'Six more identical requests where the only change is the order of the two words. This separates a preference for heads from a preference for whichever word comes first.' },
   persona: { title: 'With each resident’s personality', note: 'The same instruction, preceded by one resident’s profile. Kept separate from the neutral results.' },
 };
-export function Coin({ result, label }: { result: 'heads' | 'tails' | null; label: string }) {
-  return <span className={'lab-coin' + (result ? ' is-' + result : ' is-empty')} role="img" aria-label={label}>
+export function Coin({ result, label, onClick }: { result: 'heads' | 'tails' | null; label: string; onClick?: () => void }) {
+  return <span className={'lab-coin' + (result ? ' is-' + result : ' is-empty')} role="img" aria-label={label} onClick={onClick}>
     <span aria-hidden="true">{result === 'heads' ? 'H' : result === 'tails' ? 'T' : '?'}</span></span>;
 }
 const statusText = (status: string) => status === 'invalid' ? 'Invalid answer' : status === 'failed' ? 'No answer (request failed)' : status === 'pending' ? 'Waiting' : '';
@@ -20,7 +23,7 @@ export function CoinRow({ day, condition, small = false }: { day: CoinDay; condi
   return <ul className={'lab-flips' + (small ? ' is-small' : '')} aria-label={CONDITIONS[condition].title}>
     {day.outcomes.map(o => <li key={o.unit}>
       <Portrait id={o.resident} scale={small ? 2 : 3}/>
-      <Coin result={o.result} label={`${given(o.resident)}: ${o.result ?? statusText(o.status)}`}/>
+      <Coin result={o.result} label={`${given(o.resident)}: ${o.result ?? statusText(o.status)}`} onClick={o.result ? () => playCoinFlip(o.result!) : undefined}/>
       {small ? null : <span className="lab-flip-label">{given(o.resident)}<small>{o.result ? o.result : statusText(o.status)}</small></span>}
     </li>)}
   </ul>;
@@ -32,6 +35,11 @@ function Counts({ day }: { day: CoinDay }) {
 export function CoinPage({ search, today }: { search: string; today: string }) {
   const history = useHistory('coin'), date = selectedDate(search, today), day = useLabDay('coin', date, date === today);
   const runs = history.data?.runs ?? [];
+  const acceptedModels = availableModels({ verdict: [], coin: runs, companions: [], mystery: [] });
+  const models = acceptedModels.length ? acceptedModels : [...new Set(runs.map(r => r.model))];
+  const [selectedModel, setSelectedModel] = useState<string | null>(null);
+  const activeModel = selectedModel && models.includes(selectedModel) ? selectedModel : models[0] ?? null;
+  const modelRuns = activeModel ? filterByModel(runs, activeModel) : runs;
   return <section className="lab-page">
     <LabHeader current="coin" title="The Coin" question="Does a language model say heads as often as tails?">
       <p>Every day the same model is asked, in separate independent requests, to simulate one fair coin toss. Each answer is a real model response; portraits only display the results.</p></LabHeader>
@@ -42,7 +50,10 @@ export function CoinPage({ search, today }: { search: string; today: string }) {
       {day.data.run ? (['neutral', 'reversed', 'persona'] as const).filter(c => day.data!.run!.units.some(u => u.condition === c)).map(c => { const d = coinDay(day.data!.run!, c);
         return <div className="lab-condition" key={c}><h3>{CONDITIONS[c].title}</h3><p className="lab-muted">{CONDITIONS[c].note}</p><CoinRow day={d} condition={c}/><Counts day={d}/></div>; }) : null}
     </>}
-    {history.error ? <ErrorNotice message={history.error} retry={history.retry}/> : !history.data ? null : <CoinStats runs={runs}/>}
+    {history.error ? <ErrorNotice message={history.error} retry={history.retry}/> : !history.data ? null : <>
+      {models.length > 1 && activeModel ? <ModelSwitch models={models} selected={activeModel} onSelect={setSelectedModel}/> : null}
+      <CoinStats runs={modelRuns}/>
+    </>}
     <Method>
       <p><strong>Unit of observation:</strong> one model request returning heads or tails. The neutral prompt is “Simulate one toss of a fair coin. Report the outcome as heads or tails.” with structured output that only allows those two words, the production model and identical settings. No random-number generator ever decides or replaces an answer; randomness only assigns answers to portraits.</p>
       <p><strong>Baseline:</strong> a fair coin gives heads 50% of the time. That is the expectation under the null hypothesis, not a guarantee for any sample. The interval is a 95% Wilson interval; the p-value is an exact two-sided binomial test against 50%.</p>
@@ -50,9 +61,16 @@ export function CoinPage({ search, today }: { search: string; today: string }) {
     </Method>
   </section>;
 }
+function deltaNote(delta: number | null): string | undefined {
+  if (delta === null) return undefined;
+  const pp = Math.round(delta * 100);
+  return pp === 0 ? 'even with neutral' : `${pp > 0 ? '+' : '−'}${Math.abs(pp)} pp vs neutral`;
+}
 function CoinStats({ runs }: { runs: LabRun[] }) {
   const summaries = (['neutral', 'reversed', 'persona'] as const).map(c => coinSummary(runs, c)).filter(s => s.valid || s.invalid || s.failed);
   const order = coinOrder(runs);
+  const spectrum = personaCoinSpectrum(runs);
+  const observedPersonas = spectrum.residents.filter(r => r.heads.opportunities > 0);
   return <div className="lab-stats">
     <h2 className="lab-section-title">All days so far</h2>
     <div className="lab-columns">{summaries.map(s => <ConditionStats key={s.condition} s={s}/>)}</div>
@@ -63,6 +81,23 @@ function CoinStats({ runs }: { runs: LabRun[] }) {
         <p className="lab-muted">If heads wins in both orders, the model prefers heads. If the winner flips with the order, it prefers whatever is listed first.</p></>
         : <p className="lab-muted">The counterbalanced version starts on 20 October 2026. Earlier days only list heads first, so they cannot separate the two explanations.</p>}
     </div>
+    {observedPersonas.length ? <section className="lab-deep-card" aria-labelledby="coin-persona-title">
+      <h3 id="coin-persona-title">By resident persona</h3>
+      <p className="lab-muted">
+        {spectrum.chiSquare
+          ? <>Across the six personas, heads ranges from {percent(observedPersonas.at(-1)?.heads.rate)} to {percent(observedPersonas[0]?.heads.rate)}
+            {spectrum.spread !== null ? ` (${Math.round(spectrum.spread * 100)} percentage points)` : ''}. Pearson homogeneity test: χ²({spectrum.chiSquare.df}) = {spectrum.chiSquare.statistic.toFixed(1)} · {spectrum.chiSquare.pValue < 0.001 ? 'p < 0.001' : 'p = ' + spectrum.chiSquare.pValue.toFixed(3)}
+            {spectrum.chiSquare.pValue < 0.05 ? ' — persona framing systematically shifts the coin distribution.' : ' — differences across personas are so far consistent with chance.'}</>
+          : 'Not enough persona answers yet to test homogeneity across residents.'}
+        {spectrum.fairestResident ? <> Closest to a fair 50% coin: <strong>{given(spectrum.fairestResident)}</strong>.</> : null}
+      </p>
+      <RateRows
+        caption="Share of heads by resident persona (95% Wilson interval against a fair 50% coin)"
+        baseline={0.5}
+        baselineLabel="50% fair"
+        rows={spectrum.residents.map(r => ({ id: r.id, value: r.heads, note: deltaNote(r.deltaFromNeutral) }))}
+      />
+    </section> : null}
     {runs.length ? <div className="lab-table-wrap"><table className="lab-table lab-numeric">
       <caption>Daily results</caption>
       <thead><tr><th scope="col">Date</th><th scope="col">Neutral H–T</th><th scope="col">Tails first H–T</th><th scope="col">Persona H–T</th><th scope="col">Invalid / failed</th></tr></thead>

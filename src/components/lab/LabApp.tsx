@@ -1,7 +1,7 @@
 import { CHARACTER_IDS } from '../../lib/debate/characters';
 import { useOverview } from '../../lib/lab/client';
 import { coinDay, decisions, predictions } from '../../lib/lab/aggregate';
-import { puzzleSchema, verdictResultSchema, type LabDay, type LabOverview } from '../../lib/lab/contracts';
+import { modelDisplayName, puzzleSchema, verdictResultSchema, type LabDay, type LabOverview } from '../../lib/lab/contracts';
 import { Portrait } from '../desk/habitat/Portrait';
 import { CoinPage, CoinRow } from './Coin';
 import { FindingsBoard } from './Findings';
@@ -46,9 +46,11 @@ function Overview({ overview, error, retry }: { overview: LabOverview | null; er
       <div><h3>Compared with chance</h3><p>Each experiment states what random choice would look like, and shows how far the answers are from it, with intervals for uncertainty.</p></div>
       <div><h3>Not why</h3><p>A departure from chance is a pattern, not an explanation. These are fictional personas of one model, not people.</p></div>
     </div>
-    <Method title="Schedule, model and requests">
-      <p>The daily debate always goes first. Its jury meets when it ends; the coin, the walk and the mystery follow, sharing the same request limits. About 36 extra model requests are made per day. Opening a page never makes one.</p>
-      {overview ? <p>Model: {overview.schedule.model}. New experiments begin at {String(overview.schedule.hourUtc).padStart(2, '0')}:00 UTC.{overview.schedule.activatedOn ? ` Recording since ${dateLabel(overview.schedule.activatedOn)}.` : ' Recording has not started yet.'}</p> : null}
+    <Method title="Schedule, models and requests">
+      <p><strong>Resilient schedule.</strong> The daily debate always goes first. Its jury meets when the conversation closes; the coin, the walk and the mystery follow on a scheduled alarm loop that retries transient provider errors and preserves partial runs honestly without fabricating missing answers. Opening a page, switching models or casting a vote never triggers a model request.</p>
+      <p><strong>Multi-model challengers.</strong> Alongside the primary Gemini schedule, optional free-tier challenger models (Qwen 3 30B on Workers AI and GPT-OSS 20B on Groq) run on separate per-model request quotas. Every run stores its exact model ID and protocol version; Lab findings and charts stratify strictly by model and never pool different models together.</p>
+      <p><strong>Anonymous human comparison.</strong> Readers can cast an anonymous vote as a seventh juror on any completed debate and record their deduction on The Villa Liar without an account. Aggregate human votes and solve rates are stored without personal identifiers and compared alongside the AI jury.</p>
+      {overview ? <p>Primary model: {modelDisplayName(overview.schedule.model)} ({overview.schedule.model}).{overview.schedule.challengers?.length ? ` Configured challengers: ${overview.schedule.challengers.map(modelDisplayName).join(', ')}.` : ''} New experiments begin at {String(overview.schedule.hourUtc).padStart(2, '0')}:00 UTC.{overview.schedule.activatedOn ? ` Recording since ${dateLabel(overview.schedule.activatedOn)}.` : ' Recording has not started yet.'}</p> : null}
     </Method>
   </section>;
 }

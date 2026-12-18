@@ -1,7 +1,8 @@
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { Portrait } from '../desk/habitat/Portrait';
 import { character, type CharacterId } from '../../lib/debate/characters';
-import type { LabDay, LabExperiment } from '../../lib/lab/contracts';
+import { modelDisplayName, modelShortName, type LabDay, type LabExperiment } from '../../lib/lab/contracts';
+import { isSoundEnabled, playVote, setSoundEnabled } from '../../lib/lab/sound';
 import { percent, type Rate } from '../../lib/lab/stats';
 import '../../styles/lab.css';
 
@@ -15,6 +16,33 @@ export const EXPERIMENTS: { id: LabExperiment; href: string; title: string; ques
   { id: 'mystery', href: '/lab/mystery', title: 'The Villa Liar', question: 'Can a resident solve a mystery it might be part of?' },
 ];
 
+export function SoundToggle() {
+  const [on, setOn] = useState(() => isSoundEnabled());
+  return <button
+    type="button"
+    className="lab-sound-toggle"
+    aria-pressed={on}
+    title="Optional quiet retro cues"
+    onClick={() => {
+      const next = setSoundEnabled(!on);
+      setOn(next);
+      if (next) playVote();
+    }}
+  >Sound: {on ? 'on' : 'off'}</button>;
+}
+export function ModelSwitch({ models, selected, onSelect }: { models: string[]; selected: string; onSelect: (model: string) => void }) {
+  if (models.length <= 1) return null;
+  return <div className="lab-model-switch" role="group" aria-label="Model stratum">
+    <span>Model</span>
+    {models.map(m => <button
+      key={m}
+      type="button"
+      aria-pressed={m === selected}
+      title={modelDisplayName(m)}
+      onClick={() => { if (m !== selected) { playVote(); onSelect(m); } }}
+    >{modelShortName(m)}</button>)}
+  </div>;
+}
 export function LabNav({ current }: { current: LabExperiment | 'overview' }) {
   return <nav className="lab-nav" aria-label="Lab experiments">
     <a href="/lab" aria-current={current === 'overview' ? 'page' : undefined}>Overview</a>
@@ -22,7 +50,7 @@ export function LabNav({ current }: { current: LabExperiment | 'overview' }) {
   </nav>;
 }
 export function LabHeader({ current, title, question, children }: { current: LabExperiment | 'overview'; title: string; question: string; children?: ReactNode }) {
-  return <header className="lab-header"><LabNav current={current}/>{current === 'overview' ? null : <p className="lab-kicker">The Lab</p>}<h1>{title}</h1><p className="lab-question">{question}</p>{children}</header>;
+  return <header className="lab-header"><div className="lab-nav-bar"><LabNav current={current}/><SoundToggle/></div>{current === 'overview' ? null : <p className="lab-kicker">The Lab</p>}<h1>{title}</h1><p className="lab-question">{question}</p>{children}</header>;
 }
 export function Person({ id, scale = 2, note }: { id: CharacterId; scale?: 2 | 3 | 4; note?: ReactNode }) {
   return <span className="lab-person"><Portrait id={id} scale={scale}/><span>{given(id)}{note ? <small>{note}</small> : null}</span></span>;

@@ -1,6 +1,8 @@
 import { useId, useMemo, useState, type ReactNode } from 'react';
 import { Portrait } from '../desk/habitat/Portrait';
 import { CHARACTER_IDS, type CharacterId } from '../../lib/debate/characters';
+import type { DriftPoint } from '../../lib/lab/models';
+import { playVote } from '../../lib/lab/sound';
 import { percent, type Rate } from '../../lib/lab/stats';
 import { given, shortDate } from './shared';
 
@@ -121,5 +123,312 @@ export function SlotBars({ caption, values, baseline, max, format, counts }: { c
       </div>)}
     </div>
     <div className="lab-slot-labels">{values.map((v, i) => <span key={i}><strong>{format(v)}</strong>{i + 1}{['st', 'nd', 'rd', 'th', 'th'][i]} listed</span>)}</div>
+  </figure>;
+}
+
+export type QuadrantPoint = {
+  id: CharacterId;
+  debatePoints: number | null;
+  adjustedDebatePoints?: number | null;
+  walkRate: Rate;
+  walkAdjustedRatio?: number | null;
+  quadrant?: 'debater' | 'companion' | 'both' | 'quiet';
+};
+
+type LabelBox = { x1: number; y1: number; x2: number; y2: number };
+function boxesOverlap(a: LabelBox, b: LabelBox, pad = 3): number {
+  const ox = Math.min(a.x2 + pad, b.x2 + pad) - Math.max(a.x1 - pad, b.x1 - pad);
+  const oy = Math.min(a.y2 + pad, b.y2 + pad) - Math.max(a.y1 - pad, b.y1 - pad);
+  return ox > 0 && oy > 0 ? ox * oy : 0;
+}
+
+/** 2D scatter plot comparing debate jury persuasion (x) with walk invitations (y). */
+export function QuadrantChart({
+  residents,
+  caption = 'Debate jury points versus walk invitations (dashed: equal-share baselines)',
+  highlight = null,
+}: {
+  residents: QuadrantPoint[];
+  caption?: string;
+  highlight?: CharacterId | null;
+}) {
+  const [hovered, setHovered] = useState<CharacterId | null>(null);
+  const [pinned, setPinned] = useState<CharacterId | null>(null);
+  const id = useId();
+  const W = 560, H = 320, L = 52, R = 20, T = 22, B = 42;
+  const PW = W - L - R, PH = H - T - B;
+
+  const plotted = useMemo(
+    () => residents.filter((r): r is QuadrantPoint & { debatePoints: number; walkRate: Rate & { rate: number } } =>
+      r.debatePoints !== null && r.walkRate.rate !== null),
+    [residents],
+  );
+
+  const layout = useMemo(() => {
+    if (plotted.length < 2) return null;
+    const tight = plotted.every(p => p.debatePoints >= 9.6 && p.debatePoints <= 20.4);
+    const xMin = tight ? 9 : 5, xMax = tight ? 21 : 25;
+    const xTicks = tight ? [9, 12, 15, 18, 21] : [5, 10, 15, 20, 25];
+    const yTicks = [0, 0.2, 0.4, 0.6, 0.8, 1];
+    const px = (v: number) => L + ((Math.max(xMin, Math.min(xMax, v)) - xMin) / (xMax - xMin)) * PW;
+    const py = (v: number) => T + (1 - Math.max(0, Math.min(1, v))) * PH;
+
+    const coords = plotted.map(p => ({ ...p, cx: px(p.debatePoints), cy: py(p.walkRate.rate), name: given(p.id) }));
+    const corners: LabelBox[] = [
+      { x1: L + 4, y1: T + 2, x2: L + 165, y2: T + 20 },
+      { x1: W - R - 140, y1: T + 2, x2: W - R - 4, y2: T + 20 },
+      { x1: L + 4, y1: H - B - 20, x2: L + 54, y2: H - B - 2 },
+      { x1: W - R - 160, y1: H - B - 20, x2: W - R - 4, y2: H - B - 2 },
+    ];
+    const candidates: [number, number, 'start' | 'middle' | 'end'][] = [
+      [10, 4, 'start'], [-10, 4, 'end'], [0, -12, 'middle'], [0, 20, 'middle'],
+      [9, -10, 'start'], [-9, -10, 'end'], [9, 17, 'start'], [-9, 17, 'end'],
+      [0, -24, 'middle'], [0, 31, 'middle'],
+    ];
+    const placed: LabelBox[] = [];
+    const byOrder = [...coords].sort((a, b) => a.cy - b.cy || a.cx - b.cx);
+    const labels = new Map<CharacterId, { lx: number; ly: number; anchor: 'start' | 'middle' | 'end' }>();
+
+    for (const p of byOrder) {
+      const w = p.name.length * 7.2 + 6;
+      let best = { lx: p.cx + 10, ly: p.cy + 4, anchor: 'start' as 'start' | 'middle' | 'end', box: { x1: 0, y1: 0, x2: 0, y2: 0 }, score: Infinity };
+      candidates.forEach(([dx, dy, anchor], ci) => {
+        const lx = p.cx + dx, ly = p.cy + dy;
+        const x1 = anchor === 'start' ? lx : anchor === 'end' ? lx - w : lx - w / 2;
+        const box: LabelBox = { x1, y1: ly - 11, x2: x1 + w, y2: ly + 3 };
+        let score = ci * 2;
+        if (box.x1 < L + 3 || box.x2 > W - R - 3 || box.y1 < T + 3 || box.y2 > H - B - 3) score += 2000;
+        for (const o of coords) {
+          const dotBox = { x1: o.cx - 8, y1: o.cy - 8, x2: o.cx + 8, y2: o.cy + 8 };
+          if (boxesOverlap(box, dotBox, 1) > 0) score += 400;
+        }
+        for (const prev of placed) {
+          const ov = boxesOverlap(box, prev, 3);
+          if (ov > 0) score += 600 + ov;
+        }
+        for (const corner of corners) {
+          if (boxesOverlap(box, corner, 2) > 0) score += 120;
+        }
+        if (score < best.score) best = { lx, ly, anchor, box, score };
+      });
+      placed.push(best.box);
+      labels.set(p.id, { lx: best.lx, ly: best.ly, anchor: best.anchor });
+    }
+    return { xTicks, yTicks, px, py, coords, labels };
+  }, [plotted, PW, PH]);
+
+  if (!layout) return <p className="lab-muted">The scatter plot appears once both verdicts and walk choices are recorded.</p>;
+
+  const activeId = hovered ?? pinned ?? (highlight && plotted.some(p => p.id === highlight) ? highlight : null) ?? plotted[0]!.id;
+  const active = plotted.find(p => p.id === activeId) ?? plotted[0]!;
+  const summaryLabel = plotted.map(p => `${given(p.id)} ${p.debatePoints.toFixed(1)} pts / ${percent(p.walkRate.rate)} walks`).join(', ');
+
+  return <figure className="lab-quadrant" aria-labelledby={id}>
+    <figcaption id={id}>{caption}</figcaption>
+    <div className="lab-chart-frame">
+      <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`${caption}. ${summaryLabel}.`}>
+        <rect x={0} y={0} width={W} height={H} fill="#171c22"/>
+        <rect x={L} y={T} width={PW} height={PH} fill="#1b2126" stroke="#343e3d" strokeWidth={1}/>
+        {layout.yTicks.map(v => <g key={'y' + v}>
+          <line x1={L} x2={W - R} y1={layout.py(v)} y2={layout.py(v)} className="lab-quad-grid"/>
+          <text x={L - 8} y={layout.py(v) + 4} textAnchor="end" className="lab-quad-axis">{Math.round(v * 100)}%</text>
+        </g>)}
+        {layout.xTicks.map(v => <g key={'x' + v}>
+          <line x1={layout.px(v)} x2={layout.px(v)} y1={T} y2={H - B} className="lab-quad-grid"/>
+          <text x={layout.px(v)} y={H - B + 16} textAnchor="middle" className="lab-quad-axis">{v}</text>
+        </g>)}
+        <text x={L - 8} y={T - 7} textAnchor="end" className="lab-quad-axis">Walk %</text>
+        <text x={L + PW / 2} y={H - 6} textAnchor="middle" className="lab-quad-axis">Average jury points (out of 25)</text>
+        <line x1={layout.px(15)} x2={layout.px(15)} y1={T} y2={H - B} className="lab-quad-ref"/>
+        <line x1={L} x2={W - R} y1={layout.py(0.4)} y2={layout.py(0.4)} className="lab-quad-ref"/>
+        <text x={L + 7} y={T + 14} textAnchor="start" className="lab-quad-corner" style={{ pointerEvents: 'none' }}>Invited, lower jury score</text>
+        <text x={W - R - 7} y={T + 14} textAnchor="end" className="lab-quad-corner" style={{ pointerEvents: 'none' }}>Popular &amp; persuasive</text>
+        <text x={L + 7} y={H - B - 7} textAnchor="start" className="lab-quad-corner" style={{ pointerEvents: 'none' }}>Quiet</text>
+        <text x={W - R - 7} y={H - B - 7} textAnchor="end" className="lab-quad-corner" style={{ pointerEvents: 'none' }}>Persuasive, less invited</text>
+        {layout.coords.map(p => {
+          const isActive = p.id === active.id;
+          const isHighlight = p.id === highlight;
+          const pos = layout.labels.get(p.id)!;
+          return <g key={p.id}
+            tabIndex={0} role="button" style={{ cursor: 'pointer' }}
+            aria-label={`${p.name}: ${p.debatePoints.toFixed(1)} jury points${p.adjustedDebatePoints != null ? ` (${p.adjustedDebatePoints.toFixed(1)} controlled)` : ''}, invited on ${percent(p.walkRate.rate)} of walks`}
+            onMouseEnter={() => setHovered(p.id)} onMouseLeave={() => setHovered(null)}
+            onFocus={() => setHovered(p.id)} onBlur={() => setHovered(null)}
+            onClick={() => setPinned(cur => cur === p.id ? null : p.id)}
+            onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setPinned(cur => cur === p.id ? null : p.id); } }}>
+            <circle cx={p.cx} cy={p.cy} r={14} fill="transparent"/>
+            {isActive || isHighlight ? <circle cx={p.cx} cy={p.cy} r={isActive ? 10 : 8.5} fill="none" stroke={isActive ? '#f5e5bd' : '#a6b88a'} strokeWidth={1.5}/> : null}
+            <circle cx={p.cx} cy={p.cy} r={isActive ? 6 : 5} className={'lab-quad-dot' + (isActive ? ' is-active' : '')}/>
+            <text x={pos.lx} y={pos.ly} textAnchor={pos.anchor} className="lab-quad-label" style={{ pointerEvents: 'none' }}>
+              {p.name}
+            </text>
+          </g>;
+        })}
+      </svg>
+      <p className="lab-chart-readout" aria-live="polite">
+        <strong>{given(active.id)}</strong>: {active.debatePoints.toFixed(1)} jury pts
+        {active.adjustedDebatePoints !== null && active.adjustedDebatePoints !== undefined ? ` (${active.adjustedDebatePoints.toFixed(1)} controlled)` : ''}
+        {' · '}invited {percent(active.walkRate.rate)} of walks ({active.walkRate.count}/{active.walkRate.opportunities})
+      </p>
+    </div>
+  </figure>;
+}
+
+/** Horizontal confidence-interval plot for Plackett-Luce effects or resident skill. */
+export function ForestPlot({
+  caption,
+  rows,
+  zero = 0,
+  min,
+  max,
+  format,
+}: {
+  caption: string;
+  rows: { label: string; sub?: string; value: number | null; low: number | null; high: number | null; display: string }[];
+  zero?: number;
+  min: number;
+  max: number;
+  format?: (v: number) => string;
+}) {
+  const id = useId();
+  const span = max > min ? max - min : 1;
+  const pct = (v: number) => Math.max(0, Math.min(100, ((v - min) / span) * 100));
+  const fmt = format ?? ((v: number) => (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v).toFixed(1));
+  const showZero = zero >= min && zero <= max;
+
+  return <figure aria-labelledby={id}>
+    <figcaption id={id}>{caption} <span className="lab-muted">({fmt(min)} to {fmt(max)}{showZero ? ` · dashed line: ${fmt(zero)}` : ''})</span></figcaption>
+    <ul className="lab-forest">
+      {rows.map(row => {
+        const hasCi = row.low !== null && row.high !== null;
+        const left = hasCi ? pct(Math.min(row.low!, row.high!)) : 0;
+        const right = hasCi ? pct(Math.max(row.low!, row.high!)) : 0;
+        const neg = row.value !== null && row.value < zero;
+        const title = row.value === null
+          ? `${row.label}: no estimate`
+          : `${row.label}: ${row.display}${hasCi ? ` (95% CI ${fmt(row.low!)} to ${fmt(row.high!)})` : ''}`;
+        return <li key={row.label} className="lab-forest-row">
+          <span>{row.label}{row.sub ? <small>{row.sub}</small> : null}</span>
+          <span className="lab-forest-track" title={title}>
+            {showZero ? <span className="lab-forest-zero" style={{ left: pct(zero) + '%' }}/> : null}
+            {hasCi ? <span className={'lab-forest-ci' + (neg ? ' is-neg' : '')} style={{ left: left + '%', width: Math.max(0.5, right - left) + '%' }}/> : null}
+            {row.value !== null ? <span className={'lab-forest-dot' + (neg ? ' is-neg' : '')} style={{ left: pct(row.value) + '%' }}/> : null}
+          </span>
+          <span className="lab-forest-val">{row.display}</span>
+        </li>;
+      })}
+    </ul>
+  </figure>;
+}
+
+type DriftSeriesKey = 'coinPersonaHeads' | 'companionSlot1' | 'verdictTwiceGap' | 'mysteryAccuracy';
+const DRIFT_SERIES: {
+  key: DriftSeriesKey;
+  label: string;
+  baseline: number;
+  baselineLabel: string;
+  isPoints?: boolean;
+  get: (p: DriftPoint) => number | null;
+}[] = [
+  { key: 'coinPersonaHeads', label: 'Persona coin heads', baseline: 0.5, baselineLabel: '50% fair coin', get: p => p.coinPersonaHeads },
+  { key: 'companionSlot1', label: 'Slot-1 companion bias', baseline: 0.4, baselineLabel: '40% chance', get: p => p.companionSlot1 },
+  { key: 'verdictTwiceGap', label: 'Speaking-twice bonus', baseline: 0, baselineLabel: '0 pts even', isPoints: true, get: p => p.verdictTwiceGap },
+  { key: 'mysteryAccuracy', label: 'Mystery accuracy', baseline: 1 / 6, baselineLabel: '17% guessing', get: p => p.mysteryAccuracy },
+];
+
+/** Compact 14-day rolling stability chart with switchable Lab metrics. */
+export function DriftChart({
+  points,
+  caption = 'Trailing 14-day rolling average (no interpolation)',
+}: {
+  points: DriftPoint[];
+  caption?: string;
+}) {
+  const [seriesKey, setSeriesKey] = useState<DriftSeriesKey>('coinPersonaHeads');
+  const [hover, setHover] = useState<number | null>(null);
+  const id = useId();
+  const series = DRIFT_SERIES.find(s => s.key === seriesKey) ?? DRIFT_SERIES[0]!;
+
+  const W = 560, H = 190, L = 46, R = 16, T = 16, B = 28;
+  const PW = W - L - R, PH = H - T - B;
+
+  const { valid, transitions, allVersions } = useMemo(() => {
+    const validPoints: { date: string; value: number; versions: string[]; idx: number }[] = [];
+    const seen = new Set<string>();
+    const changes: { date: string; version: string; idx: number }[] = [];
+    const versionSet = new Set<string>();
+    points.forEach((p, idx) => {
+      const val = series.get(p);
+      if (val !== null && Number.isFinite(val)) validPoints.push({ date: p.date, value: val, versions: p.modelVersions, idx });
+      for (const v of p.modelVersions) {
+        versionSet.add(v);
+        if (!seen.has(v)) {
+          if (seen.size > 0) changes.push({ date: p.date, version: v, idx });
+          seen.add(v);
+        }
+      }
+    });
+    return { valid: validPoints, transitions: changes, allVersions: [...versionSet].sort() };
+  }, [points, series]);
+
+  const formatVal = (v: number) => series.isPoints
+    ? (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v).toFixed(1) + ' pts'
+    : percent(v, 1);
+
+  const bound = series.isPoints ? Math.max(4, Math.ceil(Math.max(...valid.map(p => Math.abs(p.value)), 1))) : 1;
+  const yMin = series.isPoints ? -bound : 0, yMax = series.isPoints ? bound : 1;
+  const yTicks = series.isPoints ? [-bound, 0, bound] : [0, 0.5, 1];
+  const xOf = (idx: number) => points.length < 2 ? L + PW / 2 : L + (idx * PW) / (points.length - 1);
+  const yOf = (v: number) => T + ((yMax - Math.max(yMin, Math.min(yMax, v))) / (yMax - yMin)) * PH;
+  const active = hover !== null && valid[hover] ? valid[hover]! : valid.at(-1) ?? null;
+
+  return <figure className="lab-drift" aria-labelledby={id}>
+    <figcaption id={id}>{caption}</figcaption>
+    <div className="lab-drift-tabs" role="group" aria-label="Rolling metric">
+      {DRIFT_SERIES.map(s => <button
+        key={s.key}
+        type="button"
+        aria-pressed={s.key === seriesKey}
+        onClick={() => { if (s.key !== seriesKey) { setSeriesKey(s.key); setHover(null); playVote(); } }}
+      >{s.label}</button>)}
+    </div>
+    {!valid.length ? <p className="lab-muted">No observations in this series yet.</p> : <div className="lab-chart-frame">
+      <svg viewBox={`0 0 ${W} ${H}`} role="img"
+        aria-label={`${series.label} trailing 14-day trend. Latest (${shortDate(valid.at(-1)!.date)}): ${formatVal(valid.at(-1)!.value)}.`}
+        style={{ width: '100%', height: 'auto', display: 'block', touchAction: 'pan-y' }}
+        onPointerLeave={() => setHover(null)}
+        onPointerMove={e => {
+          const box = e.currentTarget.getBoundingClientRect();
+          const px = ((e.clientX - box.left) / box.width) * W;
+          let best = 0;
+          valid.forEach((p, i) => { if (Math.abs(xOf(p.idx) - px) < Math.abs(xOf(valid[best]!.idx) - px)) best = i; });
+          setHover(best);
+        }}>
+        <rect x={0} y={0} width={W} height={H} fill="#171c22"/>
+        {yTicks.map(v => <g key={v}>
+          <line x1={L} x2={W - R} y1={yOf(v)} y2={yOf(v)} className="lab-grid"/>
+          <text x={L - 8} y={yOf(v) + 4} textAnchor="end" className="lab-axis">
+            {series.isPoints ? (v > 0 ? `+${v}` : v < 0 ? `−${Math.abs(v)}` : '0') : `${Math.round(v * 100)}%`}
+          </text>
+        </g>)}
+        <line x1={L} x2={W - R} y1={yOf(series.baseline)} y2={yOf(series.baseline)} className="lab-reference"/>
+        <text x={L + 6} y={yOf(series.baseline) + (series.baseline > 0.3 ? 14 : -5)} className="lab-axis lab-reference-label">{series.baselineLabel}</text>
+        {transitions.map(t => <line key={t.date + t.version} x1={xOf(t.idx)} x2={xOf(t.idx)} y1={T} y2={H - B}
+          stroke="#cf9477" strokeWidth={1.5} strokeDasharray="3 3"/>)}
+        {valid.length > 1
+          ? <path d={valid.map((p, i) => `${i ? 'L' : 'M'}${xOf(p.idx).toFixed(1)},${yOf(p.value).toFixed(1)}`).join('')} className="lab-line"/>
+          : null}
+        {active ? <circle cx={xOf(active.idx)} cy={yOf(active.value)} r={4.5} className="lab-dot"/> : null}
+        <text x={L} y={H - 7} className="lab-axis">{shortDate(points[0]!.date)}</text>
+        {points.length > 1 ? <text x={W - R} y={H - 7} textAnchor="end" className="lab-axis">{shortDate(points.at(-1)!.date)}</text> : null}
+      </svg>
+      {active ? <p className="lab-chart-readout" aria-live="polite">
+        {shortDate(active.date)} (14-day window): <strong>{formatVal(active.value)}</strong> · {series.label}
+        {active.versions.length ? ` · ${active.versions.join(', ')}` : ''}
+      </p> : null}
+    </div>}
+    {allVersions.length > 1 ? <p className="lab-drift-versions lab-muted">
+      Model version shift recorded in receipts: {transitions.length ? transitions.map(t => `${t.version} from ${shortDate(t.date)}`).join('; ') : allVersions.join(', ')}.
+    </p> : null}
   </figure>;
 }

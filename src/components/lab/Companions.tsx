@@ -1,16 +1,22 @@
 import { useState } from 'react';
 import { CHARACTER_IDS, type CharacterId } from '../../lib/debate/characters';
 import { useHistory, useLabDay } from '../../lib/lab/client';
-import { MUTUAL_BASELINE, PAIR_BASELINE, PICK_BASELINE, companionSummary, decisions } from '../../lib/lab/aggregate';
+import { MUTUAL_BASELINE, PAIR_BASELINE, PICK_BASELINE, availableModels, companionSummary, decisions, filterByModel, randomOrderRuns } from '../../lib/lab/aggregate';
 import type { LabRun } from '../../lib/lab/contracts';
+import { companionAsymmetry } from '../../lib/lab/cross';
 import { percent } from '../../lib/lab/stats';
 import { Matrix, Network, RateRows, SlotBars } from './charts';
-import { Availability, DateNav, ErrorNotice, LabHeader, Loading, Method, Person, RateText, SampleNote, dateLabel, given, selectedDate } from './shared';
+import { Availability, DateNav, ErrorNotice, LabHeader, Loading, Method, ModelSwitch, Person, RateText, SampleNote, dateLabel, given, selectedDate } from './shared';
 
 const SCENARIO = 'You are going downstairs for a short walk. You can invite exactly two of the other five residents. Who do you choose?';
 export function CompanionsPage({ search, today }: { search: string; today: string }) {
   const history = useHistory('companions'), date = selectedDate(search, today), day = useLabDay('companions', date, date === today);
   const runs = history.data?.runs ?? [];
+  const acceptedModels = availableModels({ verdict: [], coin: [], companions: runs, mystery: [] });
+  const models = acceptedModels.length ? acceptedModels : [...new Set(runs.map(r => r.model))];
+  const [selectedModel, setSelectedModel] = useState<string | null>(null);
+  const activeModel = selectedModel && models.includes(selectedModel) ? selectedModel : models[0] ?? null;
+  const modelRuns = activeModel ? filterByModel(runs, activeModel) : runs;
   return <section className="lab-page">
     <LabHeader current="companions" title="The Two Who Come" question="Whom does each resident invite, and does it repeat?">
       <blockquote className="lab-scenario">“{SCENARIO}”</blockquote>
@@ -19,7 +25,10 @@ export function CompanionsPage({ search, today }: { search: string; today: strin
     <h2 className="lab-section-title">{dateLabel(date)}</h2>
     {day.error ? <ErrorNotice message={day.error} retry={day.retry}/> : !day.data ? <Loading what="the invitations"/> : <>
       <Availability day={day.data} what="invitations"/>{day.data.run ? <DayNetwork run={day.data.run}/> : null}</>}
-    {history.error ? <ErrorNotice message={history.error} retry={history.retry}/> : history.data ? <CompanionStats runs={runs}/> : null}
+    {history.error ? <ErrorNotice message={history.error} retry={history.retry}/> : history.data ? <>
+      {models.length > 1 && activeModel ? <ModelSwitch models={models} selected={activeModel} onSelect={setSelectedModel}/> : null}
+      <CompanionStats runs={modelRuns}/>
+    </> : null}
     <Method>
       <p><strong>Unit of observation:</strong> one resident’s choice of exactly two companions on one day. Invalid answers (self-selection, duplicates, a wrong count) are rejected and retried within a small budget; they never become choices.</p>
       <p><strong>Baselines:</strong> if a resident chose uniformly at random, each of the five others would be picked 2 times in 5 (40%), and any particular pair 1 time in 10 (10%). Two residents picking each other on the same day would happen 16% of the time. A resident can be chosen only by the five others, so the denominator for “times chosen” counts only other residents’ valid choices.</p>
@@ -49,19 +58,25 @@ function DayNetwork({ run }: { run: LabRun }) {
 }
 function CompanionStats({ runs }: { runs: LabRun[] }) {
   const s = companionSummary(runs);
+  const { runs: randomRuns, excludedV1Count } = randomOrderRuns(runs);
+  const orderSummary = excludedV1Count > 0 ? companionSummary(randomRuns) : s;
+  const asym = companionAsymmetry(runs);
+  const topAsymmetries = asym.pairs.filter(p => p.gap !== null).slice(0, 4);
+  const rigid = [...asym.rigidEdges].sort((x, y) => (y.rate.rate ?? 0) - (x.rate.rate ?? 0));
   const rows = CHARACTER_IDS.map(id => ({ id, value: s.selected[id] })).sort((a, b) => (b.value.rate ?? -1) - (a.value.rate ?? -1));
   const recent = decisions(runs).reverse();
   const dates = [...new Set(recent.map(d => d.date))].slice(0, 14);
-  const top = s.positions.slice(0, 2).reduce((a, p) => ({ k: a.k + p.count, n: a.n + p.opportunities }), { k: 0, n: 0 });
-  const bottom = s.positions.slice(3).reduce((a, p) => ({ k: a.k + p.count, n: a.n + p.opportunities }), { k: 0, n: 0 });
+  const top = orderSummary.positions.slice(0, 2).reduce((a, p) => ({ k: a.k + p.count, n: a.n + p.opportunities }), { k: 0, n: 0 });
+  const bottom = orderSummary.positions.slice(3).reduce((a, p) => ({ k: a.k + p.count, n: a.n + p.opportunities }), { k: 0, n: 0 });
   const adjustedNote = (id: CharacterId) => { const a = s.adjusted[id]; return a.ratio === null ? 'few observations' : `${a.observed} invitations vs ${a.expected.toFixed(1)} expected from list position (×${a.ratio.toFixed(2)})`; };
+  const v1Note = excludedV1Count > 0 ? ` Excludes ${excludedV1Count} earlier fixed-rotation ${excludedV1Count === 1 ? 'day' : 'days'} (protocol v1).` : '';
   return <div className="lab-stats">
     <h2 className="lab-section-title">All days so far</h2>
     <SampleNote n={s.decisions} unit={s.decisions === 1 ? 'valid choice' : 'valid choices'}/>
     <div className="lab-callout">
       <h3>Position bias</h3>
-      <p>Candidates listed first or second were invited <strong>{percent(top.n ? top.k / top.n : null)}</strong> of the time; those listed fourth or fifth, <strong>{percent(bottom.n ? bottom.k / bottom.n : null)}</strong>. With no position effect, every slot would sit near 40%.</p>
-      <SlotBars caption="Share of choices that picked the candidate in each list position" values={s.positions.map(p => p.rate)} counts={s.positions.map(p => p.opportunities)} baseline={PICK_BASELINE} max={1} format={percent}/>
+      <p>Candidates listed first or second were invited <strong>{percent(top.n ? top.k / top.n : null)}</strong> of the time; those listed fourth or fifth, <strong>{percent(bottom.n ? bottom.k / bottom.n : null)}</strong>. With no position effect, every slot would sit near 40%.{v1Note}</p>
+      <SlotBars caption="Share of choices that picked the candidate in each list position" values={orderSummary.positions.map(p => p.rate)} counts={orderSummary.positions.map(p => p.opportunities)} baseline={PICK_BASELINE} max={1} format={percent}/>
       <p className="lab-muted">Because order influences the answer, a single day’s network partly reflects who happened to be listed first. Preferences are compared with position below.</p>
     </div>
     <RateRows caption="How often each resident is invited, out of the times they could have been — with what list position alone would predict" baseline={PICK_BASELINE} baselineLabel="40% by chance"
@@ -71,9 +86,25 @@ function CompanionStats({ runs }: { runs: LabRun[] }) {
       cell={(r, c) => r === c ? null : { value: s.decisionsBy[r] ? s.matrix[r][c] / s.decisionsBy[r] : null,
         text: s.decisionsBy[r] ? percent(s.matrix[r][c] / s.decisionsBy[r]) : '—', title: `${given(r)} invited ${given(c)} on ${s.matrix[r][c]} of ${s.decisionsBy[r]} days` }}
       scale={v => ({ tone: Math.min(1, Math.abs(v - PICK_BASELINE) / 0.6), side: v > PICK_BASELINE ? 'up' : v < PICK_BASELINE ? 'down' : 'none' })}/>
+    {topAsymmetries.length || rigid.length ? <div className="lab-callout">
+      <h3>Asymmetries &amp; rigid ties</h3>
+      <p>Some invitations are strongly one-way: one resident picks another nearly every day while rarely being picked back.{asym.excludedV1Count > 0 ? ` Measured on random-order days only (${asym.excludedV1Count} fixed-rotation v1 ${asym.excludedV1Count === 1 ? 'day' : 'days'} excluded).` : ''}</p>
+      {topAsymmetries.length ? <ul className="lab-asymmetry-list">
+        {topAsymmetries.map(p => {
+          const forward = (p.rateAtoB.rate ?? 0) >= (p.rateBtoA.rate ?? 0);
+          const [from, to, high, low] = forward ? [p.a, p.b, p.rateAtoB, p.rateBtoA] : [p.b, p.a, p.rateBtoA, p.rateAtoB];
+          return <li key={p.a + p.b}>
+            <span><strong>{given(from)} → {given(to)}</strong> {percent(high.rate)} <small>({high.count}/{high.opportunities})</small> vs <strong>{given(to)} → {given(from)}</strong> {percent(low.rate)} <small>({low.count}/{low.opportunities})</small></span>
+            <strong>gap {Math.round((p.gap ?? 0) * 100)} pp</strong>
+          </li>;
+        })}
+      </ul> : null}
+      {rigid.length ? <p className="lab-muted"><strong>Rigid bonds</strong> (≥95% or ≤5% over ≥10 days): {rigid.map(e => `${given(e.from)} → ${given(e.to)} ${percent(e.rate.rate)} (${e.rate.count}/${e.rate.opportunities})`).join(' · ')}.</p>
+        : <p className="lab-muted">No rigid bonds (≥95% or ≤5% over at least 10 days) yet.</p>}
+    </div> : null}
     <div className="lab-columns">
-      <div><h3>Most frequent pairs</h3><p className="lab-muted">How often a resident who is neither of the two invited exactly this pair. Chance: 10%. Before 20 October the rotated lists kept the same residents adjacent, which can inflate some pairs.</p>
-        <ol className="lab-pairs">{s.pairs.slice(0, 5).map(p => <li key={p.pair}><span>{given(p.members[0])} & {given(p.members[1])}</span><RateText value={p.value}/></li>)}</ol></div>
+      <div><h3>Most frequent pairs</h3><p className="lab-muted">How often a resident who is neither of the two invited exactly this pair. Chance: 10%.{excludedV1Count > 0 ? ` Computed on random-order days only (${excludedV1Count} fixed-rotation v1 ${excludedV1Count === 1 ? 'day' : 'days'} excluded).` : ' Before 20 October the rotated lists kept the same residents adjacent, which can inflate some pairs.'}</p>
+        <ol className="lab-pairs">{orderSummary.pairs.slice(0, 5).map(p => <li key={p.pair}><span>{given(p.members[0])} & {given(p.members[1])}</span><RateText value={p.value}/></li>)}</ol></div>
       <div><h3>Reciprocal invitations</h3><p className="lab-muted">Days both chose each other, of the days both answered. Chance: {percent(MUTUAL_BASELINE)}.</p>
         <ol className="lab-pairs">{s.mutual.slice(0, 5).map(p => <li key={p.pair}><span>{given(p.members[0])} & {given(p.members[1])}</span><RateText value={p.value}/></li>)}</ol></div>
     </div>
