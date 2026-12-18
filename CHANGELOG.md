@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-18 — Multi-model Lab, controlled statistics, resilient scheduling and living habitat
+
+- Hardened daily debate and Lab retries against transient provider outages: separated transport errors (`provider_error`, `timeout`, `network_error`, `rate_limited`) from content validation failures with up to 5 transient attempts and exponential backoff (3m → 12m → 35m → 90m for debates; 2m → 8m → 25m → 60m for the Lab), raising `LAB_DEBATE_GAP_MS` to 200 s.
+- Ended the 36-seed and character-name repetition loop: expanded `CASE_SEEDS` to 84 varied seeds (7 per domain, rotating 2 per day), widened history windows to 60 stored days (36 draft / 24 editor), added dynamic `avoidNames` extraction, token-overlap case deduplication, anti-cliché turn guidance and non-default highlight prompts.
+- Made the homepage resilient: `/` always presents the latest complete discussion and displays a quiet status ribbon when today’s edition is unfolding or held. Added an optional “Step through” table-focus playback mode around the six portraits.
+- Added controlled statistical modelling and cross-experiment analysis in the Lab without external dependencies: L2-regularized Plackett–Luce ranking decomposition (separating net resident persuasion from speaking twice, opening primacy, late-turn recency and ballot slot with 95% confidence intervals), Walk vs Debate quadrant scatter with Spearman correlation, per-resident Coin persona spectrum with Pearson χ² homogeneity test, companion asymmetry/rigid-tie diagnostics, 14-day rolling drift charts, and Mystery v2 (`villa-liar-v2`) with balanced standard (3-clue) and hard (4–5-clue) puzzles plus ECE and wrong-answer confidence reporting.
+- Added strict model stratification across every Lab page and free multi-model challenger support (`@cf/qwen/qwen3-30b-a3b-fp8` via Workers AI and `openai/gpt-oss-20b` via Groq, configurable per operator under isolated quotas that never touch Gemini’s allowance). Removed the 400-run history cap and added a lightweight `GET /v1/lab/summary` endpoint so `/` no longer downloads full coin history.
+- Added anonymous “Human Readers vs AI Jury” and “Human Readers vs Residents” comparisons using the existing signed `__Host-villa-reader` cookie (zero accounts, zero model inference), plus an opt-in Web Audio retro cue toggle (off by default, muted under reduced motion).
+- Connected `/rooms` read-only to the latest complete debate and today’s Lab companion choices while preserving all original pixel art, integer scaling and ambient movement.
+- Added a Night Shift pixel-art SVG favicon, OpenGraph/Twitter metadata, removed public `.js.map` source maps and internal HTML comments, enabled Workers traces in `wrangler.jsonc`, and added a daily read-only GitHub Actions health check.
+
 ## 2026-11-02 — What the Lab has found
 
 - Opened the Lab with four live findings computed from every stored answer: the coin's heads bias in both label orders and with personas, the effect of list position on invitations and jury points, the jury advantage of speaking twice, and mystery accuracy against stated confidence. Wording follows the numbers; models are never pooled.

@@ -12,9 +12,12 @@ function observerAssets(): Plugin {
     apply: 'build',
     configResolved(config) { output = resolve(config.root, config.build.outDir); },
     async closeBundle() {
-      await Promise.all(['fonts', 'habitat'].map((name) => cp(
-        resolve(import.meta.dirname, 'public', name), resolve(output, name), { recursive: true },
-      )));
+      await Promise.all([
+        ...['fonts', 'habitat'].map((name) => cp(
+          resolve(import.meta.dirname, 'public', name), resolve(output, name), { recursive: true },
+        )),
+        cp(resolve(import.meta.dirname, 'public', 'favicon.svg'), resolve(output, 'favicon.svg')),
+      ]);
     },
   };
 }
@@ -27,6 +30,6 @@ export default defineConfig({
     changeOrigin: true,
     rewrite: (path) => path.replace(/^\/__habitat/, ''),
   } } },
-  build: { outDir: 'dist', sourcemap: true, copyPublicDir: false },
+  build: { outDir: 'dist', sourcemap: false, copyPublicDir: false },
   test: { environment: 'node', include: ['src/**/*.test.ts'] },
 });

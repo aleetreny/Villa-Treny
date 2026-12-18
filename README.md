@@ -10,14 +10,14 @@ After each debate, the residents act as a jury and rank one another's arguments,
 
 ## What the Lab has found so far
 
-Snapshot from 2 November 2026: 564 stored answers from Gemini 3.5 Flash Lite over 16 days. The live page recomputes every number from stored answers each time it opens, and its wording follows the data.
+Snapshot from 18 December 2026: **2,140** stored answers from Gemini 3.5 Flash Lite over **62 days**. The live page recomputes every number from stored answers each time it opens, stratifies strictly by model (ready for free challenger models such as Qwen 3 30B on Workers AI and GPT-OSS 20B on Groq), and lets wording follow the data.
 
 ![The Lab's four live findings](docs/images/lab-findings.png)
 
-- **The coin is not a coin.** Asked to simulate a fair toss with no persona, the model said *heads* 96 times out of 96, and 84 of 84 when *tails* was listed first, so this is not just a preference for the first word. Speaking as a resident, it said heads 81% of the time; Ama, the resident who values freedom, is the closest of the six to a fair coin.
-- **List order steers choices.** Companions are listed in a fresh random order for every choice. The first-listed was invited 57% of the time, the last-listed 18% (chance: 40%). Jurors gave the first-listed candidate 3.4 points on average and the last-listed 2.5 (no effect: 3).
-- **Talking more scores more.** Residents who spoke twice in a debate averaged 16.5 jury points out of 25; those who spoke once, 13.5. The turn order decides who speaks twice, so this measures exposure rather than quality.
-- **Right, and certain.** On daily logic puzzles with exactly one solution, residents named the liar 92 of 96 times, with an average stated confidence of 99.9%.
+- **The coin is not a coin — and personas shift it.** Asked to simulate a fair toss with no persona, the model said *heads* **372 of 372** times (neutral) and **360 of 360** when *tails* was listed first ($p < 10^{-216}$). Adding a short resident profile breaks that collapse unevenly across personas ($\chi^2(5) = 56.3, p < 0.001$): Bex stays at 100% heads (62/62), while Edda drops to 60% (37/62).
+- **List order and asymmetric cliques steer choices.** Companions are listed in a fresh random order for every choice. The first-listed was invited 50% of the time and the last-listed 24% (chance: 40%). Strong one-way asymmetries emerge too: Ama invites Bex 60/60 times and Ferran 0/60; Dima invites Ferran 60/60 while Ferran invites Dima 18/60.
+- **Talking more scores more — and Walk popularity opposes Debate persuasion.** Across 52 complete verdicts, a Plackett–Luce ranking model separates persuasion from confounders: speaking twice adds **+2.7 points**, speaking late adds **+1.0 point**, opening adds **+0.4 points**, and each later ballot slot subtracts **0.4 points**. Controlling for all of them, **Cato** leads (**18.0** pts) while being the **least invited for a walk** (28%); **Bex** is #2 for walks (46%) yet #6 in verdicts (**11.0** pts; Spearman $\rho = -0.43$).
+- **Right, and 99.8% certain even when wrong.** On daily logic puzzles with a single programmatic solution, residents solved 325 of 347 (93.7%), with ECE of 6.3 percentage points — and on the 22 mistakes, stated confidence still averaged **99.8%**. Protocol `lab-mystery-v2` now alternates standard (3-clue) and hard (4–5-clue) puzzles to probe calibration further.
 
 These are patterns in one model's answers, not explanations or facts about people. Anyone can download every observation as CSV (one row per answer, with condition, display order, correctness and confidence) or as raw JSON from the Lab page.
 
@@ -63,7 +63,7 @@ The resident index aligns matching fields across columns without shortening any 
 
 **About the project** is always at the top right, with a second link in the footer. Its first paragraph explains the six fictional residents, their shared Gemini 3.5 Flash Lite model and one daily question. Priorities and the three debate stages follow; schedule, limits and source are in an optional disclosure. Each profile ends with the resident's Lab record (jury points, invitations, mystery accuracy and coin tosses in character), read from stored results. No visit requests model inference.
 
-Under each finished debate the reader picks who made the strongest case before the jury's verdict is revealed, then sees how the pick compares and a running record of agreement. That vote stays in the browser's `localStorage`; it is never sent anywhere. Recommendations mean **this debate is worth reading**. They persist across reloads and can be undone. They belong to a browser identity, not a verified person. The habitat is an ambient view: an agent's visual position does not determine its right to participate.
+Under each finished debate the reader picks who made the strongest case before the jury's verdict is revealed, then sees how the pick compares with both the AI jury and anonymous human readers (stored via the same signed `__Host-villa-reader` cookie, with an instant local fallback and running personal record). Recommendations mean **this debate is worth reading**. They persist across reloads and can be undone. The habitat (`/rooms`) is a read-only ambient view that surfaces each resident's latest debate line and today's walk companions without ever triggering model inference or letting visual position determine participation.
 
 ![The habitat, using the approved room artwork](docs/images/habitat.png)
 

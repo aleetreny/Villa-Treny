@@ -24,7 +24,16 @@ const release = await readPublishedRelease(() => read('/release.json'), {
 assert.equal((await read('/health')).ok, true);
 const archive = await read('/v1/debates');
 assert.ok(Array.isArray(archive.entries), 'Archive must be an actual API result.');
-const paths = ['/', '/archive', '/residents', '/residents/A', '/rooms', '/about'];
+const lab = await read('/v1/lab');
+assert.ok(lab && typeof lab === 'object' && lab.today && lab.schedule, 'Lab overview must be an actual API result.');
+const labSummary = await read('/v1/lab/summary');
+assert.ok(
+  labSummary && typeof labSummary === 'object' && typeof labSummary.totalAnswers === 'number' && labSummary.schedule,
+  'Lab summary must be an actual API result.',
+);
+const favicon = await read('/favicon.svg', 'image/svg+xml');
+assert.match(favicon, /<svg\b/);
+const paths = ['/', '/archive', '/residents', '/residents/A', '/rooms', '/lab', '/about'];
 if (archive.entries[0]) {
   const date = archive.entries[0].date;
   assert.match(date, /^\d{4}-\d{2}-\d{2}$/);
@@ -39,4 +48,4 @@ for (const path of paths) {
   assert.match(html, /id="root"/);
 }
 await read('/v1/admin/debates', 'application/json', 401);
-console.log(`Public Villa Treny release ${release.commit.slice(0, 7)} verified: ${paths.length} pages, saved archive, protected administration; zero mutations or inference.`);
+console.log(`Public Villa Treny release ${release.commit.slice(0, 7)} verified: ${paths.length} pages, favicon, saved archive, Lab overview and summary, protected administration; zero mutations or inference.`);

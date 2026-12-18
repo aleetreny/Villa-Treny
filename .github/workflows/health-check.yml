@@ -1,0 +1,157 @@
+name: Daily production health check
+on:
+  schedule:
+    - cron: '0 12 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: production-health-check
+  cancel-in-progress: false
+jobs:
+  health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Check production health, debates and Lab (read-only)
+        run: |
+          node --input-type=module <<'EOF'
+          const ORIGIN = 'https://aleetreny-habitat-runtime.alejandrotreny100.workers.dev';
+          const EXPERIMENTS = ['verdict', 'coin', 'companions', 'mystery'];
+          const failures = [];
+          const warnings = [];
+
+          async function fetchJson(path) {
+            let lastError;
+            for (let attempt = 1; attempt <= 2; attempt++) {
+              try {
+                const response = await fetch(ORIGIN + path, {
+                  headers: { accept: 'application/json', 'cache-control': 'no-cache' },
+                  signal: AbortSignal.timeout(20_000),
+                  redirect: 'error',
+                });
+                const contentType = response.headers.get('content-type') ?? '';
+                const bodyText = await response.text();
+                if (response.status >= 500 && attempt < 2) {
+                  lastError = new Error(`${path}: HTTP ${response.status}`);
+                  await new Promise((resolve) => setTimeout(resolve, 3_000));
+                  continue;
+                }
+                if (response.status !== 200) {
+                  throw new Error(`${path}: expected HTTP 200, got ${response.status} (${bodyText.slice(0, 240)})`);
+                }
+                if (!contentType.includes('application/json')) {
+                  throw new Error(`${path}: expected application/json, got ${contentType || 'none'}`);
+                }
+                return JSON.parse(bodyText);
+              } catch (error) {
+                lastError = error;
+                if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 3_000));
+              }
+            }
+            throw lastError;
+          }
+
+          function utcDayNumber(isoDate) {
+            const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate);
+            if (!match) return Number.NaN;
+            return Math.floor(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])) / 86_400_000);
+          }
+
+          const todayUtc = new Date().toISOString().slice(0, 10);
+          const todayDay = utcDayNumber(todayUtc);
+          console.log(`Villa Treny read-only health check at ${new Date().toISOString()} (UTC date ${todayUtc})`);
+
+          try {
+            const health = await fetchJson('/health');
+            if (health?.ok !== true) {
+              failures.push(`/health returned ok=${JSON.stringify(health?.ok)} (body: ${JSON.stringify(health)})`);
+            } else {
+              console.log(`OK /health: service=${health.service ?? 'unknown'}`);
+            }
+          } catch (error) {
+            failures.push(error instanceof Error ? error.message : String(error));
+          }
+
+          try {
+            const archive = await fetchJson('/v1/debates');
+            if (!Array.isArray(archive?.entries) || archive.entries.length === 0) {
+              failures.push(`/v1/debates returned no entries (schedule=${JSON.stringify(archive?.schedule)})`);
+            } else {
+              const sorted = [...archive.entries].sort((a, b) => String(b.date).localeCompare(String(a.date)));
+              const latest = sorted[0];
+              const latestDay = utcDayNumber(String(latest.date));
+              const ageDays = todayDay - latestDay;
+              console.log(
+                `Debates: ${archive.entries.length} entries on page 1, latest=${latest.date} (status=${latest.status}, age=${ageDays}d, model=${latest.model}, enabled=${archive.schedule?.enabled})`,
+              );
+              if (!Number.isFinite(ageDays)) {
+                failures.push(`/v1/debates latest entry has invalid date: ${JSON.stringify(latest.date)}`);
+              } else if (ageDays > 2) {
+                failures.push(
+                  `/v1/debates appears stalled: latest edition is ${latest.date} (${ageDays} days old, max allowed 2; status=${latest.status})`,
+                );
+              }
+
+              let consecutiveHeld = 0;
+              for (const entry of sorted) {
+                if (entry.status === 'held') consecutiveHeld += 1;
+                else break;
+              }
+              if (consecutiveHeld > 1) {
+                failures.push(
+                  `/v1/debates has ${consecutiveHeld} consecutive held editions (${sorted.slice(0, consecutiveHeld).map((entry) => entry.date).join(', ')})`,
+                );
+              } else if (consecutiveHeld === 1) {
+                warnings.push(`Latest debate (${latest.date}) is held.`);
+              }
+            }
+          } catch (error) {
+            failures.push(error instanceof Error ? error.message : String(error));
+          }
+
+          try {
+            const lab = await fetchJson('/v1/lab');
+            if (!lab || typeof lab !== 'object' || !lab.today || !lab.schedule) {
+              failures.push(`/v1/lab returned malformed overview: ${JSON.stringify(lab).slice(0, 240)}`);
+            } else {
+              const missing = EXPERIMENTS.filter((name) => !lab.today[name]);
+              if (missing.length > 0) {
+                failures.push(`/v1/lab today overview missing experiments: ${missing.join(', ')}`);
+              } else {
+                const statuses = EXPERIMENTS.map((name) => `${name}=${lab.today[name].availability}`).join(', ');
+                console.log(`OK /v1/lab: today=${lab.schedule.today}, enabled=${lab.schedule.enabled}, ${statuses}`);
+              }
+            }
+          } catch (error) {
+            failures.push(error instanceof Error ? error.message : String(error));
+          }
+
+          try {
+            const summary = await fetchJson('/v1/lab/summary');
+            if (!summary || typeof summary !== 'object' || typeof summary.totalAnswers !== 'number' || !summary.schedule) {
+              failures.push(`/v1/lab/summary returned malformed payload: ${JSON.stringify(summary).slice(0, 240)}`);
+            } else {
+              console.log(
+                `OK /v1/lab/summary: totalAnswers=${summary.totalAnswers}, totalDays=${summary.totalDays}, primaryModel=${summary.primaryModel ?? 'none'}`,
+              );
+            }
+          } catch (error) {
+            failures.push(error instanceof Error ? error.message : String(error));
+          }
+
+          for (const warning of warnings) {
+            console.log(`::warning::${warning}`);
+          }
+          if (failures.length > 0) {
+            for (const failure of failures) {
+              console.error(`::error::${failure}`);
+            }
+            console.error(`Health check failed with ${failures.length} error(s).`);
+            process.exit(1);
+          }
+          console.log('All Villa Treny production health checks passed (read-only, zero inference).');
+          EOF
