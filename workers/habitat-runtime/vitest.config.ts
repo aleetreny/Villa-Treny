@@ -27,7 +27,7 @@ export default defineConfig({
         compatibilityDate: runtime.compatibility_date,
         compatibilityFlags: runtime.compatibility_flags,
         modulesRules: [{ type: 'CompiledWasm', include: ['**/*.wasm'], fallthrough: true }],
-        bindings: runtime.vars,
+        bindings: { ...runtime.vars, LAB_CHALLENGERS: '' },
         durableObjects,
       },
     }),

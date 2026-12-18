@@ -74,9 +74,34 @@ function validPrompt(prompt: GeminiPrompt, timeoutMs: number): boolean {
     && Boolean(prompt.jsonSchema) && typeof prompt.jsonSchema === 'object' && !Array.isArray(prompt.jsonSchema);
 }
 
+const GROQ_UNSUPPORTED_SCHEMA_KEYS = new Set([
+  'minLength', 'maxLength', 'minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum',
+  'multipleOf', 'minItems', 'maxItems', 'uniqueItems', 'pattern', 'format',
+  'minProperties', 'maxProperties', 'patternProperties',
+]);
+
+/** Groq strict structured outputs reject or ignore value/length constraints;
+ * strip unsupported keywords before dispatch while keeping local Zod checks. */
+export function sanitizeGroqSchema(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sanitizeGroqSchema);
+  if (value !== null && typeof value === 'object') {
+    const clean: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (GROQ_UNSUPPORTED_SCHEMA_KEYS.has(key)) continue;
+      clean[key] = sanitizeGroqSchema(entry);
+    }
+    return clean;
+  }
+  return value;
+}
+
 function parseJsonObject(value: unknown): { ok: true; payload: Record<string, unknown>; text: string } | { ok: false; text: string | null } {
   if (typeof value === 'string') {
-    const cleaned = value.trim().replace(/^<think>[\s\S]*?<\/think>\s*/, '');
+    const cleaned = value
+      .trim()
+      .replace(/^<think>[\s\S]*?<\/think>\s*/i, '')
+      .replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1')
+      .trim();
     try {
       const parsed: unknown = JSON.parse(cleaned);
       if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -239,7 +264,7 @@ async function runGroqLab(input: {
   const apiKey = input.env.GROQ_API_KEY?.trim();
   if (!apiKey) return finish('missing_key');
   if (!validPrompt(input.prompt, input.timeoutMs)) return finish('invalid_request');
-  const maxTokens = Math.min(input.prompt.maxOutputTokens ?? 1024, 1024);
+  const maxTokens = Math.min(input.prompt.maxOutputTokens ?? 2048, 2048);
   const body = JSON.stringify({
     model: input.model,
     messages: [
@@ -252,7 +277,7 @@ async function runGroqLab(input: {
     stream: false,
     response_format: {
       type: 'json_schema',
-      json_schema: { name: 'lab_answer', strict: true, schema: input.prompt.jsonSchema },
+      json_schema: { name: 'lab_answer', strict: true, schema: sanitizeGroqSchema(input.prompt.jsonSchema) },
     },
   });
   const deadline = AbortSignal.timeout(input.timeoutMs);

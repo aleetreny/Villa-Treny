@@ -8,7 +8,7 @@ import type { GeminiPrompt } from '../providers/gemini';
  * wording change requires a new protocol so stored results stay comparable. */
 export const given = (id: CharacterId) => character(id).name.split(' ')[0]!;
 export const THINKING = { verdict: 'MEDIUM', coin: 'LOW', companions: 'LOW', mystery: 'MEDIUM' } as const;
-export const maxOutput = (model: string) => model === 'gemini-3.8-flash' ? 8192 : model.startsWith('gemini-') ? 4096 : 1024;
+export const maxOutput = (model: string) => model === 'gemini-3.8-flash' ? 8192 : model.startsWith('gemini-') ? 4096 : model === 'openai/gpt-oss-20b' ? 2048 : 1024;
 function output(model: string, schema: Parameters<typeof jsonSchema>[0], thinkingLevel: 'LOW' | 'MEDIUM' | 'HIGH') {
   return { jsonSchema: jsonSchema(schema), thinkingLevel, maxOutputTokens: maxOutput(model), maxRequestBytes: 64 * 1024 };
 }

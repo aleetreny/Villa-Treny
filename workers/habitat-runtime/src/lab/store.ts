@@ -22,7 +22,10 @@ export async function digestOf(prompt: GeminiPrompt): Promise<string> {
 /** SQLite tables for the Lab, inside the forum's Durable Object so one alarm
  * and one quota ledger govern every model request. Reads never dispatch. */
 export class LabStore {
-  constructor(private readonly sql: SqlStorage) {
+  constructor(
+    private readonly sql: SqlStorage,
+    private readonly defaultChallengers: readonly LabChallengerModel[] = [],
+  ) {
     sql.exec(`
       CREATE TABLE IF NOT EXISTS lab_config (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS lab_runs (id TEXT PRIMARY KEY, experiment TEXT NOT NULL, date TEXT NOT NULL, body TEXT NOT NULL);
@@ -35,11 +38,11 @@ export class LabStore {
   }
   settings(): LabSettings {
     const row = this.sql.exec<{ body: string }>('SELECT body FROM lab_config WHERE id=1').toArray()[0];
-    if (!row) return { enabled: false, activatedOn: null, challengers: [] };
+    if (!row) return { enabled: false, activatedOn: null, challengers: [...this.defaultChallengers] };
     const parsed = JSON.parse(row.body) as Partial<LabSettings>;
     const challengers = Array.isArray(parsed.challengers)
       ? [...new Set(parsed.challengers.filter((m): m is LabChallengerModel => (LAB_CHALLENGER_MODELS as readonly string[]).includes(m)))]
-      : [];
+      : [...this.defaultChallengers];
     return { enabled: Boolean(parsed.enabled), activatedOn: parsed.activatedOn ?? null, challengers };
   }
   configure(raw: unknown, today: string): LabSettings {

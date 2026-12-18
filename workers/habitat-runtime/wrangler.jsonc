@@ -76,6 +76,7 @@
     "GROQ_MODEL": "openai/gpt-oss-20b",
     "GROQ_DAILY_TOTAL_TOKENS_LIMIT": "200000",
     "GROQ_120B_ENABLED": "true",
-    "GROQ_120B_DAILY_TOTAL_TOKENS_LIMIT": "200000"
+    "GROQ_120B_DAILY_TOTAL_TOKENS_LIMIT": "200000",
+    "LAB_CHALLENGERS": "@cf/qwen/qwen3-30b-a3b-fp8,openai/gpt-oss-20b"
   }
 }

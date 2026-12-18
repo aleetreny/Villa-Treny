@@ -4,8 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DebateForum } from '../src/debate/forum';
 import { labHttp } from '../src/lab/http';
 import { TRANSIENT_ATTEMPT_CAP, TRANSIENT_BACKOFF_MS, UNIT_ATTEMPT_CAP, applyLabResult, closeRun, modelSlug, newCoinRun, newMysteryRun, newVerdictRun, randomCandidates, rotatedCandidates } from '../src/lab/experiments';
-import { COIN_INSTRUCTION, COIN_INSTRUCTION_REVERSED, coinPrompt } from '../src/lab/prompts';
-import { GROQ_LAB_MODEL, QWEN_LAB_MODEL, labModelDailyCap, runLabModel } from '../src/lab/provider';
+import { COIN_INSTRUCTION, COIN_INSTRUCTION_REVERSED, coinPrompt, mysteryPrompt } from '../src/lab/prompts';
+import { GROQ_LAB_MODEL, QWEN_LAB_MODEL, labModelDailyCap, runLabModel, sanitizeGroqSchema } from '../src/lab/provider';
+import { LabStore } from '../src/lab/store';
 import { runGemini, type GeminiPrompt, type GeminiResult } from '../src/providers/gemini';
 import { generatePuzzle } from '../../../src/lib/lab/mystery';
 import { CHARACTER_IDS, type CharacterId } from '../../../src/lib/debate/characters';
@@ -370,6 +371,54 @@ describe('the Lab', () => {
       fetcher: async () => new Response('slow down', { status: 429, headers: { 'retry-after': '45' } }),
     });
     expect(groqRateLimited).toMatchObject({ ok: false, code: 'rate_limited', retryAfterMs: 45_000 });
+
+    // Qwen markdown-fenced JSON after <think> parses cleanly.
+    const fencedQwen = await runLabModel({
+      env: { ...env, AI: { run: vi.fn(async () => ({
+        id: 'qwen-fence', model: QWEN_LAB_MODEL,
+        choices: [{ finish_reason: 'stop', message: { content: '<think>reasoning</think>\n```json\n{"result":"heads"}\n```' } }],
+        usage: { prompt_tokens: 40, completion_tokens: 15, total_tokens: 55 },
+      })) } as unknown as Ai },
+      model: QWEN_LAB_MODEL, prompt,
+    });
+    expect(fencedQwen).toMatchObject({ ok: true, code: 'ok', payload: { result: 'heads' } });
+
+    // Groq reasoning challengers get a 2048 token ceiling and strip strict-mode unsupported JSON Schema constraints.
+    const groqMysteryPrompt = mysteryPrompt(generatePuzzle('2026-12-18'), 'A', GROQ_LAB_MODEL);
+    expect(groqMysteryPrompt.maxOutputTokens).toBe(2048);
+    const sanitized = sanitizeGroqSchema(groqMysteryPrompt.jsonSchema) as { properties: Record<string, Record<string, unknown>> };
+    expect(sanitized.properties.explanation).not.toHaveProperty('minLength');
+    expect(sanitized.properties.explanation).not.toHaveProperty('maxLength');
+    expect(sanitized.properties.confidence).not.toHaveProperty('minimum');
+    expect(sanitized.properties.confidence).not.toHaveProperty('maximum');
+    const groqMysteryFetcher = vi.fn(async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body)) as { max_completion_tokens: number; response_format: { json_schema: { schema: { properties: Record<string, Record<string, unknown>> } } } };
+      expect(body.max_completion_tokens).toBe(2048);
+      expect(body.response_format.json_schema.schema.properties.explanation).not.toHaveProperty('minLength');
+      return new Response(JSON.stringify({
+        id: 'groq-m1', model: GROQ_LAB_MODEL,
+        choices: [{ finish_reason: 'stop', message: { content: '{"culprit":"A","explanation":"A must be the liar.","confidence":95}' } }],
+        usage: { prompt_tokens: 200, completion_tokens: 80, total_tokens: 280 },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+    const groqMystery = await runLabModel({ env: { ...env, GROQ_API_KEY: 'test-groq-key' }, model: GROQ_LAB_MODEL, prompt: groqMysteryPrompt, fetcher: groqMysteryFetcher });
+    expect(groqMystery).toMatchObject({ ok: true, code: 'ok', payload: { culprit: 'A', confidence: 95 } });
+  });
+
+  it('inherits default challengers from env until explicitly overridden in lab_config', async () => {
+    const s = stub();
+    const res = await runInDurableObject(s, (_i, ctx) => {
+      // Simulate existing production lab_config written before challengers existed.
+      ctx.storage.sql.exec("INSERT INTO lab_config(id,body) VALUES(1,'{\"enabled\":true,\"activatedOn\":\"2026-10-18\"}') ON CONFLICT(id) DO UPDATE SET body=excluded.body");
+      const store = new LabStore(ctx.storage.sql, [QWEN_LAB_MODEL, GROQ_LAB_MODEL]);
+      const inherited = store.settings();
+      const overridden = store.configure({ enabled: true, challengers: [] }, '2026-12-18');
+      const afterOverride = store.settings();
+      return { inherited, overridden, afterOverride };
+    });
+    expect(res.inherited).toEqual({ enabled: true, activatedOn: '2026-10-18', challengers: [QWEN_LAB_MODEL, GROQ_LAB_MODEL] });
+    expect(res.overridden.challengers).toEqual([]);
+    expect(res.afterOverride.challengers).toEqual([]);
   });
 
   it('schedules Gemini primary before Qwen challenger without spending Gemini quota on Qwen', async () => {

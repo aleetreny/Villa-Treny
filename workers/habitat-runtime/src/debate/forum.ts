@@ -7,7 +7,7 @@ import { GEMINI_MODELS, runGemini, type GeminiModel, type GeminiResult } from '.
 import { applyDailyResult, DAILY_HOUR_UTC, MAX_DAY_ATTEMPTS, newDebate, nextDailyTask, publicDay, verifyCompletedDay, type DailyRecord } from './daily';
 import { modelDailyCap, nextQuotaDay, quotaDate, unknownResult } from './budget';
 import { LAB_CHALLENGER_MODELS, LAB_EXPERIMENTS, coinOutputSchema, humanMysterySubmitSchema, labSummarySchema, puzzleSchema, verdictResultSchema,
-  type HumanMysteryStats, type HumanSummary, type LabExperiment, type LabRun, type LabSummary } from '../../../../src/lib/lab/contracts';
+  type HumanMysteryStats, type HumanSummary, type LabChallengerModel, type LabExperiment, type LabRun, type LabSummary } from '../../../../src/lib/lab/contracts';
 import { LabStore, digestOf, type LabAttempt } from '../lab/store';
 import { promptFor, type CompletedDebate } from '../lab/experiments';
 import { labModelDailyCap, runLabModel, unknownLabResult, type LabModelResult } from '../lab/provider';
@@ -48,7 +48,13 @@ export class DebateForum extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS debate_jury_votes (day TEXT NOT NULL, reader TEXT NOT NULL, pick TEXT NOT NULL, updated INTEGER NOT NULL, PRIMARY KEY(day, reader));
       CREATE TABLE IF NOT EXISTS lab_mystery_guesses (date TEXT NOT NULL, reader TEXT NOT NULL, guess TEXT NOT NULL, correct INTEGER NOT NULL, updated INTEGER NOT NULL, PRIMARY KEY(date, reader));
     `);
-    this.lab = new LabStore(ctx.storage.sql);
+    const defaultChallengers = [...new Set(
+      (env.LAB_CHALLENGERS ?? '')
+        .split(',')
+        .map(s => s.trim())
+        .filter((m): m is LabChallengerModel => (LAB_CHALLENGER_MODELS as readonly string[]).includes(m)),
+    )];
+    this.lab = new LabStore(ctx.storage.sql, defaultChallengers);
   }
   /** One provider ledger for debate, Lab and registered external usage. */
   private usage(model: string, quotaDay: string) {
