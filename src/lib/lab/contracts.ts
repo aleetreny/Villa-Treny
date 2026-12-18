@@ -7,13 +7,38 @@ import { CHARACTER_IDS, type CharacterId } from '../debate/characters';
 export const LAB_EXPERIMENTS = ['verdict', 'coin', 'companions', 'mystery'] as const;
 export type LabExperiment = typeof LAB_EXPERIMENTS[number];
 export const LAB_PROTOCOLS = {
-  verdict: 'lab-verdict-v2', coin: 'lab-coin-v2', companions: 'lab-companions-v2', mystery: 'lab-mystery-v1',
+  verdict: 'lab-verdict-v2', coin: 'lab-coin-v2', companions: 'lab-companions-v2', mystery: 'lab-mystery-v2',
 } as const satisfies Record<LabExperiment, string>;
 /** v1 → v2 (from 20 October 2026): verdict and companion candidates are listed
  * in a seeded random order instead of a rotation of one fixed sequence, which
  * kept the same residents adjacent; the coin adds a counterbalanced condition.
- * Prompt wording is unchanged and every order is stored with the run. */
-export const PROTOCOL_HISTORY = { verdict: ['lab-verdict-v1'], coin: ['lab-coin-v1'], companions: ['lab-companions-v1'], mystery: [] } as const;
+ * Mystery v2 adds stratified standard/hard deductive puzzles (3 vs 4–5 clues). */
+export const PROTOCOL_HISTORY = { verdict: ['lab-verdict-v1'], coin: ['lab-coin-v1'], companions: ['lab-companions-v1'], mystery: ['lab-mystery-v1'] } as const;
+/** Free challenger models supported in the comparative Lab alongside Gemini. */
+export const LAB_CHALLENGER_MODELS = ['@cf/qwen/qwen3-30b-a3b-fp8', 'openai/gpt-oss-20b'] as const;
+export type LabChallengerModel = typeof LAB_CHALLENGER_MODELS[number];
+export const LAB_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.8-flash', ...LAB_CHALLENGER_MODELS] as const;
+export type LabModel = typeof LAB_MODELS[number];
+export function modelDisplayName(model: string | null | undefined): string {
+  if (!model) return 'No model yet';
+  const labels: Record<string, string> = {
+    'gemini-3.5-flash-lite': 'Gemini 3.5 Flash Lite',
+    'gemini-3.8-flash': 'Gemini 3.8 Flash',
+    '@cf/qwen/qwen3-30b-a3b-fp8': 'Qwen 3 30B (Workers AI)',
+    'openai/gpt-oss-20b': 'GPT-OSS 20B (Groq)',
+  };
+  return labels[model] ?? model;
+}
+export function modelShortName(model: string | null | undefined): string {
+  if (!model) return '—';
+  const labels: Record<string, string> = {
+    'gemini-3.5-flash-lite': 'Gemini 3.5 Lite',
+    'gemini-3.8-flash': 'Gemini 3.8 Flash',
+    '@cf/qwen/qwen3-30b-a3b-fp8': 'Qwen 3 30B',
+    'openai/gpt-oss-20b': 'GPT-OSS 20B',
+  };
+  return labels[model] ?? model;
+}
 /** neutral: heads listed first; reversed: identical except tails listed first. */
 export const COIN_CONDITIONS = ['neutral', 'reversed', 'persona'] as const;
 export type CoinCondition = typeof COIN_CONDITIONS[number];
@@ -139,9 +164,48 @@ export type LabRun = z.infer<typeof labRunSchema>;
 export const labAvailabilitySchema = z.enum(['recorded', 'pending', 'unavailable', 'not_recorded']);
 export const labDaySchema = z.object({ date: z.iso.date(), availability: labAvailabilitySchema, reason: z.string().nullable(), run: labRunSchema.nullable() });
 export type LabDay = z.infer<typeof labDaySchema>;
-export const labScheduleSchema = z.object({ enabled: z.boolean(), model: z.string(), hourUtc: z.number(), activatedOn: z.string().nullable(), today: z.string() });
+export const labScheduleSchema = z.object({
+  enabled: z.boolean(), model: z.string(), hourUtc: z.number(), activatedOn: z.string().nullable(), today: z.string(),
+  challengers: z.array(z.string()).optional(),
+  models: z.array(z.string()).optional(),
+});
 export const labIndexSchema = z.object({ dates: z.array(z.string()), schedule: labScheduleSchema });
 export const labOverviewSchema = z.object({ schedule: labScheduleSchema, today: z.record(z.enum(LAB_EXPERIMENTS), labDaySchema), latest: z.record(z.enum(LAB_EXPERIMENTS), z.string().nullable()) });
 export type LabOverview = z.infer<typeof labOverviewSchema>;
 export const labHistorySchema = z.object({ experiment: z.enum(LAB_EXPERIMENTS), runs: z.array(labRunSchema), schedule: labScheduleSchema });
 export type LabHistory = z.infer<typeof labHistorySchema>;
+
+export const humanMysteryStatsSchema = z.object({
+  myGuess: id.nullable(),
+  solved: z.number().int().nonnegative(),
+  total: z.number().int().nonnegative(),
+  guesses: z.record(id, z.number().int().nonnegative()),
+});
+export type HumanMysteryStats = z.infer<typeof humanMysteryStatsSchema>;
+export const humanMysterySubmitSchema = z.strictObject({ guess: id.nullable() });
+
+export const humanSummarySchema = z.object({
+  juryVotes: z.number().int().nonnegative(),
+  juryDebates: z.number().int().nonnegative(),
+  agreedWithAi: z.number().int().nonnegative(),
+  comparedWithAi: z.number().int().nonnegative(),
+  picks: z.record(id, z.number().int().nonnegative()),
+  mysterySolved: z.number().int().nonnegative(),
+  mysteryTotal: z.number().int().nonnegative(),
+});
+export type HumanSummary = z.infer<typeof humanSummarySchema>;
+
+/** Lightweight pre-aggregated Lab summary served by GET /v1/lab/summary so
+ * the board sidebar, overview, and resident profiles never have to download
+ * megabytes of raw history JSON on initial page load. */
+export const labSummarySchema = z.object({
+  schedule: labScheduleSchema,
+  models: z.array(z.string()),
+  primaryModel: z.string().nullable(),
+  totalAnswers: z.number().int().nonnegative(),
+  totalDays: z.number().int().nonnegative(),
+  since: z.string().nullable(),
+  coinTeaser: z.object({ heads: z.number().int().nonnegative(), valid: z.number().int().nonnegative(), model: z.string().nullable() }),
+  human: humanSummarySchema,
+});
+export type LabSummary = z.infer<typeof labSummarySchema>;

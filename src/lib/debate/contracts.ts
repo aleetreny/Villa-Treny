@@ -77,10 +77,43 @@ export const archiveSchema = z.object({ entries: z.array(debateCardSchema), next
   schedule: z.object({ hourUtc: z.number(), enabled: z.boolean(), model: z.string() }) });
 export type DebateArchive = z.infer<typeof archiveSchema>;
 
+const characterIdEnum = z.enum(CHARACTER_IDS);
+export const humanJuryCountsSchema = z.record(characterIdEnum, z.number().int().nonnegative());
+export const humanJuryVoteSchema = z.object({
+  myPick: characterIdEnum.nullable(),
+  counts: humanJuryCountsSchema,
+  total: z.number().int().nonnegative(),
+});
+export type HumanJuryVote = z.infer<typeof humanJuryVoteSchema>;
+export const humanJurySubmitSchema = z.strictObject({ pick: characterIdEnum.nullable() });
+
 export const countWords = (text: string) => text.trim().split(/\s+/u).filter(Boolean).length;
 export const normal = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 export function jsonSchema(schema: z.ZodType): Record<string, unknown> {
   const json = z.toJSONSchema(schema, { target: 'draft-2020-12' }); delete json.$schema; return json;
+}
+const STOP_WORDS = new Set([
+  'the', 'and', 'for', 'with', 'from', 'that', 'this', 'what', 'should', 'how', 'about', 'their', 'they', 'them',
+  'his', 'her', 'she', 'wants', 'want', 'insists', 'believes', 'values', 'decide', 'decision', 'choice', 'dilemma',
+  'into', 'over', 'after', 'before', 'between', 'would', 'could', 'will', 'have', 'has', 'been', 'being', 'more',
+  'most', 'some', 'other', 'others', 'only', 'just', 'keep', 'make', 'take', 'give', 'tell', 'share', 'use', 'using',
+]);
+export function salientTokens(text: string): Set<string> {
+  return new Set(normal(text).split(' ').filter(w => w.length >= 4 && !STOP_WORDS.has(w)));
+}
+export function tokenOverlap(a: Set<string>, b: Set<string>): number {
+  if (!a.size || !b.size) return 0;
+  let shared = 0;
+  for (const token of a) if (b.has(token)) shared++;
+  return shared / Math.min(a.size, b.size);
+}
+export function isRepeatedCase(candidate: Pick<DailyCase, 'title' | 'question' | 'context'>, old: Pick<DailyCase, 'title' | 'question' | 'context'>): boolean {
+  if (normal(old.title) === normal(candidate.title) || normal(old.question) === normal(candidate.question)) return true;
+  const titleA = salientTokens(candidate.title), titleB = salientTokens(old.title);
+  if (titleA.size >= 2 && titleB.size >= 2 && tokenOverlap(titleA, titleB) >= 0.65) return true;
+  const bodyA = salientTokens(`${candidate.title} ${candidate.question}`), bodyB = salientTokens(`${old.title} ${old.question}`);
+  if (bodyA.size >= 4 && bodyB.size >= 4 && tokenOverlap(bodyA, bodyB) >= 0.55) return true;
+  return false;
 }
 export function caseIssues(value: DailyCase, history: readonly DailyCase[]): string[] {
   const issues: string[] = [];
@@ -88,7 +121,7 @@ export function caseIssues(value: DailyCase, history: readonly DailyCase[]): str
   if ((value.question.match(/\?/g) ?? []).length !== 1 || !value.question.endsWith('?')) issues.push('one_open_question');
   if (/^(should|would|could|can|may|must|is|are|do|does|will|has|have)\b/i.test(value.question)) issues.push('closed_question');
   if (/^how (?:should|can|could|might) .{1,80}\b(?:balance|weigh)\b|^what should guide|^what principles should/i.test(value.question)) issues.push('stock_balance_template');
-  if (history.some(old => normal(old.title) === normal(value.title) || normal(old.question) === normal(value.question))) issues.push('repeated_case');
+  if (history.some(old => isRepeatedCase(value, old))) issues.push('repeated_case');
   if (value.facts.some(fact => !normal(value.context).includes(normal(fact)))) issues.push('facts_must_quote_context');
   return issues;
 }

@@ -171,3 +171,89 @@ export function solveStatements(statements: Pick<Statement, 'speaker' | 'truthSe
   return CHARACTER_IDS.filter(c => statements.length === 6 && new Set(statements.map(s => s.speaker)).size === 6
     && statements.every(s => s.truthSet.includes(c) === (s.speaker !== c)));
 }
+
+export const MYSTERY_VERSION_V2 = 'villa-liar-v2';
+export const SCENARIOS_V2 = [
+  ...SCENARIOS,
+  { id: 'thermometer', title: 'The silver thermometer', setting: 'The infirmary’s silver thermometer is gone. Its velvet case still lies open beside the washbasin.', question: 'Who took the thermometer?' },
+  { id: 'logbook', title: 'The dock logbook', setting: 'The night ferry has just tied up. A wet rectangle marks the spot where the dock logbook lay.', question: 'Who took the logbook?' },
+  { id: 'ledger', title: 'The blue ledger', setting: 'A loose ribbon hangs from the gap left by the blue ledger on the top shelf in Records.', question: 'Who took the ledger?' },
+  { id: 'shears', title: 'The pruning shears', setting: 'The conservatory roses have been cut for supper. The red-handled shears are missing from the potting bench.', question: 'Who took the shears?' },
+  { id: 'radio-dial', title: 'The radio dial', setting: 'The weather bulletin is due. Someone has pulled the ivory tuning dial off the radio in the common room.', question: 'Who took the dial?' },
+  { id: 'coffee-tin', title: 'The coffee tin', setting: 'The kettle is whistling. A ring of fresh grounds is all that remains of the yellow coffee tin in the pantry.', question: 'Who took the coffee tin?' },
+] as const;
+
+const reference = (s: Shape) => ['truthful', 'liar', 'conditional'].includes(s.kind);
+export function acceptableHard(shapes: Shape[]): boolean {
+  return shapes.length === 6 && shapes.every((s, i) => s.speaker === i && s.kind !== 'accuse')
+    && new Set(shapes.map(s => s.kind)).size >= 4 && shapes.filter(reference).length >= 2
+    && shapes.filter(s => s.kind === 'innocent' && s.subjects[0] === s.speaker).length <= 1
+    && new Set(shapes.map(s => s.kind + s.subjects.join())).size === 6
+    && solve(shapes).join() === '0' && minimalClues(shapes) >= 4;
+}
+
+export const HARD_FALLBACK_TEMPLATES: Shape[][] = [
+  [{ speaker: 0, kind: 'group', subjects: [2, 3, 5] }, { speaker: 1, kind: 'truthful', subjects: [2] },
+    { speaker: 2, kind: 'innocent', subjects: [1] }, { speaker: 3, kind: 'neither', subjects: [2, 3] },
+    { speaker: 4, kind: 'group', subjects: [0, 2, 5] }, { speaker: 5, kind: 'truthful', subjects: [1] }],
+  [{ speaker: 0, kind: 'group', subjects: [2, 3, 4] }, { speaker: 1, kind: 'neither', subjects: [1, 5] },
+    { speaker: 2, kind: 'truthful', subjects: [5] }, { speaker: 3, kind: 'neither', subjects: [2, 3] },
+    { speaker: 4, kind: 'innocent', subjects: [5] }, { speaker: 5, kind: 'truthful', subjects: [3] }],
+  [{ speaker: 0, kind: 'neither', subjects: [0, 3] }, { speaker: 1, kind: 'innocent', subjects: [5] },
+    { speaker: 2, kind: 'truthful', subjects: [5] }, { speaker: 3, kind: 'group', subjects: [0, 1, 2] },
+    { speaker: 4, kind: 'innocent', subjects: [4] }, { speaker: 5, kind: 'truthful', subjects: [4] }],
+];
+
+const rolesByIndex = [0, 1, 2, 3, 4, 5];
+// Precompute consistent clues. A clue excluding three suspects could always
+// be extended to a solution with at most two more clues, so cannot be hard.
+function cluePool(speaker: number) {
+  const pool: { shape: Shape; remaining: number[] }[] = [];
+  for (const kind of KINDS) {
+    const size = kind === 'group' ? 3 : ['either', 'neither', 'conditional'].includes(kind) ? 2 : 1;
+    for (let mask = 1; mask < 64; mask++) {
+      const subjects = rolesByIndex.filter(i => mask & (1 << i));
+      if (subjects.length !== size || (['liar', 'truthful', 'accuse'].includes(kind) && subjects.includes(speaker))) continue;
+      const shape = { speaker, kind, subjects };
+      const remaining = solve([shape]);
+      if (remaining.includes(0) && remaining.length >= 3) pool.push({ shape, remaining });
+    }
+  }
+  return pool;
+}
+const pools = rolesByIndex.map(cluePool);
+
+export function generatePuzzleV2(date: string, budget = 6000): Puzzle {
+  const day = dayNumber(date), hard = day % 2 !== 0;
+  const seed = seedOf(MYSTERY_VERSION_V2 + ':' + date), random = rng(seed), culprit = culpritFor(date);
+  const roles = [culprit, ...shuffle(CHARACTER_IDS.filter(id => id !== culprit), random)];
+  // Shuffle each block so no setting permanently predicts the difficulty.
+  const block = Math.floor(day / SCENARIOS_V2.length);
+  const scenario = shuffle(SCENARIOS_V2, rng(seedOf(MYSTERY_VERSION_V2 + ':scenes:' + block)))[day - block * SCENARIOS_V2.length]!;
+  // On hard days reserve four suspects who each need a separate clue.
+  // Any clue eliminating two suspects must eliminate the fifth one too.
+  const fifth = 1 + Math.floor(random() * 5);
+  const choices = pools.map(pool => pool.filter(({ shape, remaining }) => !hard ||
+    (shape.kind !== 'accuse' && (remaining.length >= 5 || (remaining.length === 4 && !remaining.includes(fifth))))));
+  let shapes: Shape[] | undefined, attempts = 0;
+  const valid = hard ? acceptableHard : acceptable;
+  while (!shapes && attempts < budget) {
+    attempts++;
+    const candidate = choices.map(pool => pool[Math.floor(random() * pool.length)]!.shape);
+    if (valid(candidate)) shapes = candidate;
+  }
+  const fallback = hard ? HARD_FALLBACK_TEMPLATES : FALLBACK_TEMPLATES;
+  shapes ??= fallback[seed % fallback.length]!;
+  const texts = shapes.map(s => render(s, roles));
+  const statements = shapes.map((s, i) => ({
+    speaker: roles[s.speaker]!, kind: s.kind, subjects: s.subjects.map(r => roles[r]!),
+    text: texts[i]!, truthSet: truthSet(s).map(r => roles[r]!).sort(),
+  })).sort((a, b) => CHARACTER_IDS.indexOf(a.speaker) - CHARACTER_IDS.indexOf(b.speaker));
+  const solutions = solveStatements(statements);
+  if (solutions.join() !== culprit) throw new Error('Invalid Villa Liar solution for ' + date);
+  return { version: MYSTERY_VERSION_V2, seed, attempts: Math.max(1, attempts), scenario: { ...scenario },
+    rule: MYSTERY_RULE, culprit, statements, solutions, template: { signature: signature(shapes), roles },
+    difficulty: { minimalClues: minimalClues(shapes), directClues: shapes.filter(s => ['accuse', 'innocent'].includes(s.kind)).length,
+      referenceClues: shapes.filter(reference).length, level: hard ? 'hard' : 'standard' },
+    explanation: explain(shapes, roles, texts) };
+}

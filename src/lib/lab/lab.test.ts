@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { CHARACTER_IDS, type CharacterId } from '../debate/characters';
 import { binomialPmf, binomialTest, rate, rateReading, wilson } from './stats';
 import { headToHead, tally, verdict } from './verdict';
-import { FALLBACK_TEMPLATES, SCENARIOS, acceptable, culpritFor, dayNumber, generatePuzzle, rng, shuffle, solve, solveStatements } from './mystery';
+import { FALLBACK_TEMPLATES, SCENARIOS, acceptable, culpritFor, dayNumber, generatePuzzle, generatePuzzleV2, rng, shuffle, solve, solveStatements } from './mystery';
 import { acceptedOutput, ballotIssues, companionIssues, type Ballot, type LabRun, type LabUnit } from './contracts';
 import { MUTUAL_BASELINE, PAIR_BASELINE, PICK_BASELINE, coinOrder, coinSummary, companionSummary, mysterySummary, verdictSummary } from './aggregate';
 
@@ -129,7 +129,11 @@ describe('the Villa Liar generator', () => {
       }
       throw new Error('Unrecognised statement: ' + text);
     };
-    for (const date of years.slice(0, 400)) for (const s of generatePuzzle(date).statements) expect(read(s.speaker, s.text).sort()).toEqual([...s.truthSet].sort());
+    for (const [generate, dates] of [[generatePuzzle, years.slice(0, 400)], [generatePuzzleV2, years]] as const) {
+      for (const date of dates) for (const s of generate(date).statements) {
+        expect(read(s.speaker, s.text).sort()).toEqual([...s.truthSet].sort());
+      }
+    }
   });
   it('rejects inconsistent and ambiguous statement sets', () => {
     const none = [0, 1, 2, 3, 4, 5].map(speaker => ({ speaker, kind: 'accuse' as const, subjects: [(speaker + 1) % 6] }));

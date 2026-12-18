@@ -15,11 +15,20 @@ export default tseslint.config(
       'playwright-report',
       'node_modules',
       '.local',
+      '_local',
+      'villa-treny',
       '**/worker-configuration.d.ts',
     ],
   },
   eslint.configs.recommended,
   ...tseslint.configs.recommended,
+  {
+    languageOptions: {
+      parserOptions: {
+        tsconfigRootDir: import.meta.dirname,
+      },
+    },
+  },
   {
     files: ['src/**/*.{ts,tsx}'],
     languageOptions: {

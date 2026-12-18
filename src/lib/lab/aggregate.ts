@@ -1,5 +1,6 @@
 import { CHARACTER_IDS, type CharacterId } from '../debate/characters';
-import { coinOutputSchema, companionInputSchema, mysteryAcceptedSchema, puzzleSchema, verdictInputSchema, verdictResultSchema,
+import type { LabHistories } from './findings';
+import { LAB_CHALLENGER_MODELS, LAB_EXPERIMENTS, LAB_PROTOCOLS, coinOutputSchema, companionInputSchema, mysteryAcceptedSchema, puzzleSchema, verdictInputSchema, verdictResultSchema,
   type Ballot, type CoinCondition, type LabRun, type Puzzle, type VerdictResult } from './contracts';
 import { rate, wilson, binomialTest, type Rate } from './stats';
 
@@ -10,6 +11,27 @@ export function strata(runs: LabRun[]): string[] {
   return [...new Set([...runs].sort((a, b) => b.date.localeCompare(a.date)).map(stratum))];
 }
 const byDate = (runs: LabRun[]) => [...runs].sort((a, b) => a.date.localeCompare(b.date));
+
+export function filterByModel(runs: LabRun[], model: string | null): LabRun[] {
+  return runs.filter(run => run.model === model);
+}
+
+/** Prefer the newest primary model over challengers run later the same day. */
+export function availableModels(all: LabHistories): string[] {
+  const challenger = (run: LabRun) => Number(LAB_CHALLENGER_MODELS.some(m => m === run.model));
+  const runs = LAB_EXPERIMENTS.flatMap(e => all[e]).filter(r => r.units.some(u => u.status === 'accepted'));
+  runs.sort((a, b) => challenger(a) - challenger(b) || b.date.localeCompare(a.date)
+    || b.createdAt - a.createdAt || a.model.localeCompare(b.model));
+  return [...new Set(runs.map(r => r.model))];
+}
+
+/** Keep v1 only for experiments/models with no randomized lists yet. */
+export function randomOrderRuns(runs: LabRun[]): { runs: LabRun[]; excludedV1Count: number } {
+  const key = (r: LabRun) => r.experiment + ':' + r.model;
+  const randomized = new Set(runs.filter(r => r.protocol === LAB_PROTOCOLS[r.experiment]).map(key));
+  const selected = runs.filter(r => !randomized.has(key(r)) || !['lab-verdict-v1', 'lab-companions-v1'].includes(r.protocol));
+  return { runs: selected, excludedV1Count: runs.length - selected.length };
+}
 
 /* ---------------- Coin ---------------- */
 export type CoinDay = { date: string; heads: number; tails: number; invalid: number; failed: number; pending: number; outcomes: { unit: string; resident: CharacterId; result: 'heads' | 'tails' | null; status: string }[] };

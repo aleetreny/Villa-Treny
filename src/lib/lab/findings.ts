@@ -1,6 +1,6 @@
 import { CHARACTER_IDS, type CharacterId } from '../debate/characters';
-import { LAB_EXPERIMENTS, companionInputSchema, verdictInputSchema, type LabExperiment, type LabRun } from './contracts';
-import { coinOrder, coinSummary, companionSummary, mysterySummary, predictions, verdictOf, verdictSummary, type CoinOrder, type CoinSummary } from './aggregate';
+import { labSummarySchema, type HumanSummary, type LabSummary, type LabOverview, LAB_EXPERIMENTS, companionInputSchema, verdictInputSchema, type LabExperiment, type LabRun } from './contracts';
+import { availableModels, filterByModel, coinDay, coinOrder, coinSummary, companionSummary, mysterySummary, predictions, verdictOf, verdictSummary, type CoinOrder, type CoinSummary } from './aggregate';
 import { rate, type Rate } from './stats';
 
 /** Cross-experiment readings of the stored Lab history: the headline findings,
@@ -17,6 +17,26 @@ export function forModel(all: LabHistories, model: string | null): LabHistories 
   return Object.fromEntries(LAB_EXPERIMENTS.map(e => [e, all[e].filter(r => r.model === model)])) as LabHistories;
 }
 const accepted = (runs: LabRun[]) => runs.reduce((n, r) => n + r.units.filter(u => u.status === 'accepted').length, 0);
+
+/** Counts cover all accepted answers. Only the primary model supplies the teaser. */
+export function buildLabSummary(all: LabHistories, schedule: LabOverview['schedule'], human?: HumanSummary): LabSummary {
+  const models = availableModels(all);
+  const primaryModel = models.includes(schedule.model) ? schedule.model : models[0] ?? null;
+  const runs = LAB_EXPERIMENTS.flatMap(e => all[e]).filter(r => r.units.some(u => u.status === 'accepted'));
+  const dates = [...new Set(runs.map(r => r.date))].sort();
+  let heads = 0, valid = 0;
+  for (const run of filterByModel(all.coin, primaryModel)) {
+    const day = coinDay(run, 'neutral');
+    heads += day.heads;
+    valid += day.heads + day.tails;
+  }
+  return labSummarySchema.parse({
+    schedule, models, primaryModel, totalAnswers: accepted(runs), totalDays: dates.length, since: dates[0] ?? null,
+    coinTeaser: { heads, valid, model: primaryModel },
+    human: human ?? { juryVotes: 0, juryDebates: 0, agreedWithAi: 0, comparedWithAi: 0,
+      picks: Object.fromEntries(CHARACTER_IDS.map(id => [id, 0])), mysterySolved: 0, mysteryTotal: 0 },
+  });
+}
 
 export type Findings = {
   model: string | null; answers: number; days: number; since: string | null;
