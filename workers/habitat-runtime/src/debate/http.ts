@@ -1,12 +1,24 @@
 import { z } from 'zod';
+import type { CharacterId } from '../../../../src/lib/debate/characters';
+import { humanJurySubmitSchema, type HumanJuryVote } from '../../../../src/lib/debate/contracts';
 import { hasValidAdminToken } from '../auth';
 import { adminSecret } from '../habitat-world';
 import { errorResponse, jsonResponse, readJson } from '../http';
 import type { DebateForum } from './forum';
 import { archiveFilterSchema } from './archive';
 
+type JuryForumMethods = {
+  getJuryVote(id: string, reader: string): Promise<HumanJuryVote | null>;
+  setJuryVote(id: string, reader: string, pick: CharacterId | null, network: string): Promise<HumanJuryVote | { error: string }>;
+};
+type JuryForum = Omit<DurableObjectStub<DebateForum>, keyof JuryForumMethods> & JuryForumMethods;
+
 const dateSchema = z.iso.date();
-const json = (value: unknown, privateResponse = false) => jsonResponse(value, { headers: { 'cache-control': privateResponse ? 'private, no-store' : 'public, max-age=10', 'x-content-type-options': 'nosniff' } });
+const json = (value: unknown, privateResponse = false) => {
+  const response = jsonResponse(value);
+  response.headers.set('cache-control', privateResponse ? 'private, no-store' : 'public, max-age=10');
+  return response;
+};
 const hex = (buffer: ArrayBuffer) => [...new Uint8Array(buffer)].map(x => x.toString(16).padStart(2,'0')).join('');
 async function sign(secret: string, value: string) {
   const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
@@ -48,31 +60,39 @@ export async function debateHttp(request: Request, env: Env): Promise<Response |
         const filter=archiveFilterSchema.parse({...raw,...(raw.score!==undefined?{score:Number(raw.score)}:{})});
         return json(await forum.getArchive(filter));
       }
-      const match = url.pathname.match(/^\/v1\/debates\/(\d{4}-\d{2}-\d{2})(\/recommendation)?$/);
+      const match = url.pathname.match(/^\/v1\/debates\/(\d{4}-\d{2}-\d{2})(\/recommendation|\/jury-vote)?$/);
       if (match) {
         const id = dateSchema.parse(match[1]);
         if (!match[2] && request.method === 'GET') {
           const day = await forum.getEdition(id);
           return day ? json(day) : errorResponse(404, 'edition_not_found', 'This debate is not in the archive.');
         }
-        if (match[2] && ['GET','PUT'].includes(request.method)) {
+        if ((match[2] === '/recommendation' || match[2] === '/jury-vote') && ['GET','PUT'].includes(request.method)) {
+          const isJury = match[2] === '/jury-vote';
+          const juryForum = forum as unknown as JuryForum;
           const secret = adminSecret(env);
-          if (!secret) return errorResponse(503, 'voting_unavailable', 'Recommendations are temporarily unavailable.');
+          if (!secret) return errorResponse(503, 'voting_unavailable', isJury ? 'Jury voting is temporarily unavailable.' : 'Recommendations are temporarily unavailable.');
           let identity = await reader(request, secret);
           if (request.method === 'GET') {
             const fresh = !identity; identity ??= crypto.randomUUID();
-            const vote = await forum.getVote(id, identity);
+            const vote = isJury ? await juryForum.getJuryVote(id, identity) : await forum.getVote(id, identity);
             if (!vote) return errorResponse(404, 'edition_not_found', 'This debate is not in the archive.');
             const response = json(vote, true);
             if (fresh) response.headers.set('set-cookie', `__Host-villa-reader=${identity}.${await sign(secret, 'reader:' + identity)}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=31536000`);
             return response;
           }
-          if (request.headers.get('origin') !== url.origin || request.headers.get('sec-fetch-site') === 'cross-site') return errorResponse(403, 'origin_required', 'Open the board before recommending a debate.');
+          if (request.headers.get('origin') !== url.origin || request.headers.get('sec-fetch-site') === 'cross-site') return errorResponse(403, 'origin_required', isJury ? 'Open the board before voting in the jury.' : 'Open the board before recommending a debate.');
           if (!identity) return errorResponse(409, 'reader_cookie_required', 'Allow this site’s cookie, then try again.');
-          const input = z.strictObject({ recommended: z.boolean() }).parse(await readJson(request));
           const network = await sign(secret, 'network:' + new Date().toISOString().slice(0,10) + ':' + (request.headers.get('cf-connecting-ip') ?? 'local'));
+          if (isJury) {
+            const input = humanJurySubmitSchema.parse(await readJson(request));
+            const result = await juryForum.setJuryVote(id, identity, input.pick, network);
+            if ('error' in result) return errorResponse(result.error === 'rate_limited' ? 429 : 409, result.error, result.error === 'rate_limited' ? 'Too many changes. Try again later.' : 'Jury voting opens once the debate is complete.');
+            return json(result, true);
+          }
+          const input = z.strictObject({ recommended: z.boolean() }).parse(await readJson(request));
           const result = await forum.vote(id, identity, input.recommended, network);
-          if ('error' in result) return errorResponse(result.error === 'rate_limited' ? 429 : 409, result.error!, result.error === 'rate_limited' ? 'Too many changes. Try again later.' : 'Recommendations open when all twelve posts are published.');
+          if ('error' in result) return errorResponse(result.error === 'rate_limited' ? 429 : 409, result.error!, result.error === 'rate_limited' ? 'Too many changes. Try again later.' : 'Recommendations open once the debate is complete.');
           return json(result, true);
         }
       }

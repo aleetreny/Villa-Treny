@@ -7,11 +7,16 @@ import { dailyBrief, dailyOpening, dailyReply, digestPrompt, draftPrompt, editPr
 
 export const DAILY_HOUR_UTC = 9;
 export const MAX_DAY_ATTEMPTS = 20;
+const TRANSIENT_CODES = ['provider_error', 'timeout', 'network_error', 'rate_limited'] as const;
+const FATAL_CODES = ['authentication', 'missing_key', 'unexpected_model', 'invalid_request'] as const;
+const TRANSIENT_BACKOFF_MS = [180_000, 720_000, 2_100_000, 5_400_000] as const;
+const MAX_TRANSIENT_ATTEMPTS = 5;
+const MAX_CONTENT_ATTEMPTS = 3;
 export const dailyRecordSchema = publicDebateSchema.omit({ recommendations: true }).extend({
   phase: z.enum(['draft', 'edit', 'opening', 'replies', 'conversation', 'summary', 'done']),
   // Stored drafts predate the tighter generation bounds; keep them recoverable.
   draft: z.strictObject({ candidates: z.array(debateCaseSchema).length(3) }).nullable(), draftNumber: z.number().int().min(1).max(2),
-  editorialFeedback: z.array(z.string()).max(12), attempts: z.record(z.string(), z.number().int().min(0).max(3)),
+  editorialFeedback: z.array(z.string()).max(12), attempts: z.record(z.string(), z.number().int().min(0).max(6)),
   heldReason: z.string().nullable(), lastFailure: z.string().nullable(),
 });
 export type DailyRecord = z.infer<typeof dailyRecordSchema>;
@@ -175,6 +180,13 @@ function validatePayload(day: DailyRecord, task: DailyTask, payload: unknown, hi
   return issues;
 }
 
+function retryDelayMs(result: GeminiResult, attempt: number, transient: boolean): number {
+  if (!transient) return Math.max(result.retryAfterMs ?? 0, 30_000 * attempt);
+  if (result.code === 'rate_limited') return Math.max(result.retryAfterMs ?? 3_600_000, 30_000);
+  const backoff = TRANSIENT_BACKOFF_MS[Math.min(attempt - 1, TRANSIENT_BACKOFF_MS.length - 1)]!;
+  return Math.max(backoff, result.retryAfterMs ?? 0, 30_000);
+}
+
 /** State transition only. The store must charge and persist the attempt first.
  * Replayed/stale task results cannot append a duplicate or replace an accepted post. */
 export function applyDailyResult(before: DailyRecord, task: DailyTask, result: GeminiResult, history: readonly DailyCase[], now: number): { day: DailyRecord; accepted: boolean; issues: string[] } {
@@ -186,9 +198,13 @@ export function applyDailyResult(before: DailyRecord, task: DailyTask, result: G
   day.updatedAt = now;
   day.lastFailure = issues.join(',') || null;
   if (issues.length) {
-    if (['authentication', 'missing_key', 'unexpected_model', 'invalid_request'].includes(result.code)) day.heldReason = result.code;
-    else if (day.attempts[task.id]! >= 3 || Object.values(day.attempts).reduce((a, b) => a + b, 0) >= MAX_DAY_ATTEMPTS) day.heldReason = 'attempt_limit';
-    day.nextAttemptAt = day.heldReason ? null : now + Math.max(result.retryAfterMs ?? (result.code === 'rate_limited' ? 3_600_000 : 60_000 * day.attempts[task.id]!), 30_000);
+    const attempt = day.attempts[task.id]!;
+    const totalAttempts = Object.values(day.attempts).reduce((a, b) => a + b, 0);
+    const transient = !result.ok && (TRANSIENT_CODES as readonly string[]).includes(result.code);
+    const taskLimit = transient ? MAX_TRANSIENT_ATTEMPTS : MAX_CONTENT_ATTEMPTS;
+    if (!result.ok && (FATAL_CODES as readonly string[]).includes(result.code)) day.heldReason = result.code;
+    else if (attempt >= taskLimit || totalAttempts >= MAX_DAY_ATTEMPTS) day.heldReason = 'attempt_limit';
+    day.nextAttemptAt = day.heldReason ? null : now + retryDelayMs(result, attempt, transient);
     day.status = statusFor(day);
     return { day, accepted: false, issues };
   }

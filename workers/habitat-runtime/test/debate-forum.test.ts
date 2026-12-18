@@ -6,6 +6,8 @@ import { debateHttp } from '../src/debate/http';
 import { nextDailyTask } from '../src/debate/daily';
 import { runGemini } from '../src/providers/gemini';
 import { completedDay, completedConversation, payloadFor, successful } from './fixtures/daily';
+import { applyLabResult, newMysteryRun, newVerdictRun } from '../src/lab/experiments';
+import { CHARACTER_IDS } from '../../../src/lib/debate/characters';
 vi.mock('../src/providers/gemini', async original => ({...await original<typeof import('../src/providers/gemini')>(),runGemini:vi.fn()}));
 beforeEach(()=>vi.clearAllMocks());
 afterEach(()=>vi.restoreAllMocks());
@@ -84,5 +86,69 @@ describe('durable daily forum',()=>{
    expect((await debateHttp(make('https://forum.test',cookie+'a'),testEnv))?.status).toBe(409);
    expect((await debateHttp(make('https://forum.test'),testEnv))?.status).toBe(200);
    expect(await s.getEdition('2026-09-09')).toMatchObject({recommendations:1});
+ });
+ it('records anonymous human jury votes, mystery guesses and AI verdict agreement', async () => {
+   const s = stub();
+   const day = completedConversation('2026-10-20');
+   await seed(s, { ...day, status: 'summarizing', phase: 'summary', summary: null });
+   expect(await s.setJuryVote(day.id, 'r1', 'A', 'net')).toEqual({ error: 'not_ready' });
+   expect(await s.getJuryVote('2099-01-01', 'r1')).toBeNull();
+
+   await runInDurableObject(s, (_i, ctx) => {
+     ctx.storage.sql.exec('UPDATE debate_days SET body=? WHERE id=?', JSON.stringify(day), day.id);
+   });
+   expect(await s.setJuryVote(day.id, 'r1', 'A', 'net')).toEqual({ myPick: 'A', counts: { A: 1, B: 0, C: 0, D: 0, E: 0, F: 0 }, total: 1 });
+   // Idempotent repeat does not double count.
+   expect(await s.setJuryVote(day.id, 'r1', 'A', 'net')).toEqual({ myPick: 'A', counts: { A: 1, B: 0, C: 0, D: 0, E: 0, F: 0 }, total: 1 });
+   expect(await s.setJuryVote(day.id, 'r2', 'B', 'net')).toEqual({ myPick: 'B', counts: { A: 1, B: 1, C: 0, D: 0, E: 0, F: 0 }, total: 2 });
+   expect(await s.setJuryVote(day.id, 'r2', null, 'net')).toEqual({ myPick: null, counts: { A: 1, B: 0, C: 0, D: 0, E: 0, F: 0 }, total: 1 });
+   expect(await s.setJuryVote(day.id, 'r2', 'B', 'net')).toEqual({ myPick: 'B', counts: { A: 1, B: 1, C: 0, D: 0, E: 0, F: 0 }, total: 2 });
+
+   // Seed a completed primary AI verdict where A is the clear winner.
+   const now = Date.parse(day.id + 'T11:00:00Z');
+   let verdictRun = newVerdictRun({ id: day.id, protocol: day.protocol, case: day.case!, posts: day.posts }, 'gemini-3.5-flash-lite', now);
+   for (const voter of CHARACTER_IDS) {
+     const others = CHARACTER_IDS.filter(id => id !== voter);
+     const ranking = voter === 'A' ? others : ['A', ...others.filter(id => id !== 'A')];
+     verdictRun = applyLabResult(verdictRun, voter, `v#${voter}`, now, 'sha256:x', successful({ ranking, reason: 'Clear argument on the main constraint.' }), now + 10);
+   }
+   expect(verdictRun.status).toBe('complete');
+
+   // Also seed a mystery run and record one correct and one wrong human guess.
+   const mysteryRun = newMysteryRun(day.id, 'gemini-3.5-flash-lite', now);
+   const culprit = (mysteryRun.input as { culprit: (typeof CHARACTER_IDS)[number] }).culprit;
+   const wrong = CHARACTER_IDS.find(id => id !== culprit)!;
+   await runInDurableObject(s, (_i, ctx) => {
+     ctx.storage.sql.exec('INSERT INTO lab_runs(id,experiment,date,body) VALUES(?,?,?,?)', verdictRun.id, verdictRun.experiment, verdictRun.date, JSON.stringify(verdictRun));
+     ctx.storage.sql.exec('INSERT INTO lab_runs(id,experiment,date,body) VALUES(?,?,?,?)', mysteryRun.id, mysteryRun.experiment, mysteryRun.date, JSON.stringify(mysteryRun));
+   });
+   expect(await s.setMysteryGuess(day.id, 'r1', culprit, 'net')).toMatchObject({ myGuess: culprit, solved: 1, total: 1 });
+   expect(await s.setMysteryGuess(day.id, 'r2', wrong, 'net')).toMatchObject({ myGuess: wrong, solved: 1, total: 2 });
+
+   expect(await s.getHumanSummary()).toEqual({
+     juryVotes: 2,
+     juryDebates: 1,
+     agreedWithAi: 1,
+     comparedWithAi: 2,
+     picks: { A: 1, B: 1, C: 0, D: 0, E: 0, F: 0 },
+     mysterySolved: 1,
+     mysteryTotal: 2,
+   });
+
+   // Verify signed-cookie HTTP integration on /v1/debates/:id/jury-vote too.
+   const shared = env.DEBATE_FORUM.getByName('villa-treny-daily-v1');
+   await seed(shared, day);
+   const testEnv = { ...env, ADMIN_TOKEN: 'test-debate-admin-secret' };
+   const getJury = await debateHttp(new Request(`https://forum.test/v1/debates/${day.id}/jury-vote`), testEnv);
+   expect(getJury?.status).toBe(200);
+   const cookie = getJury!.headers.get('set-cookie')!.split(';')[0]!;
+   const putJury = await debateHttp(new Request(`https://forum.test/v1/debates/${day.id}/jury-vote`, {
+     method: 'PUT',
+     headers: { origin: 'https://forum.test', cookie, 'content-type': 'application/json' },
+     body: JSON.stringify({ pick: 'C' }),
+   }), testEnv);
+   expect(putJury?.status).toBe(200);
+   expect(await putJury!.json()).toEqual({ myPick: 'C', counts: { A: 0, B: 0, C: 1, D: 0, E: 0, F: 0 }, total: 1 });
+   expect(runGemini).not.toHaveBeenCalled();
  });
 });

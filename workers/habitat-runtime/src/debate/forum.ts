@@ -1,13 +1,16 @@
 import { DurableObject } from 'cloudflare:workers';
 import { z } from 'zod';
 import { archiveFilterSchema, archiveQuery } from './archive';
-import { DAILY_PROTOCOL, isConversation, archiveSchema, type DailyCase } from '../../../../src/lib/debate/contracts';
+import { CHARACTER_IDS, type CharacterId } from '../../../../src/lib/debate/characters';
+import { DAILY_PROTOCOL, isConversation, archiveSchema, humanJurySubmitSchema, type DailyCase, type HumanJuryVote } from '../../../../src/lib/debate/contracts';
 import { GEMINI_MODELS, runGemini, type GeminiModel, type GeminiResult } from '../providers/gemini';
 import { applyDailyResult, DAILY_HOUR_UTC, MAX_DAY_ATTEMPTS, newDebate, nextDailyTask, publicDay, verifyCompletedDay, type DailyRecord } from './daily';
 import { modelDailyCap, nextQuotaDay, quotaDate, unknownResult } from './budget';
-import { LAB_EXPERIMENTS, type LabExperiment } from '../../../../src/lib/lab/contracts';
+import { LAB_CHALLENGER_MODELS, LAB_EXPERIMENTS, coinOutputSchema, humanMysterySubmitSchema, labSummarySchema, puzzleSchema, verdictResultSchema,
+  type HumanMysteryStats, type HumanSummary, type LabExperiment, type LabRun, type LabSummary } from '../../../../src/lib/lab/contracts';
 import { LabStore, digestOf, type LabAttempt } from '../lab/store';
 import { promptFor, type CompletedDebate } from '../lab/experiments';
+import { labModelDailyCap, runLabModel, unknownLabResult, type LabModelResult } from '../lab/provider';
 
 type Settings = { enabled: boolean; model: GeminiModel; activatedAt: number | null };
 type Attempt = { id: string; day: string; task: string; model: GeminiModel; started: number; deadline: number; state: string; result: string | null };
@@ -17,11 +20,14 @@ const nextEdition = (now: number) => { const d = new Date(now); d.setUTCHours(DA
 /** The Lab's working date runs from one 09:00 UTC edition to the next. */
 export const labDate = (now: number) => new Date(now - DAILY_HOUR_UTC * 3_600_000).toISOString().slice(0, 10);
 /** The debate keeps priority: the Lab only dispatches while today's debate is
- * finished, held, or waiting more than two minutes for a retry or quota. */
-const LAB_DEBATE_GAP_MS = 120_000;
+ * finished, held, or waiting more than 3m20s for a retry or quota. */
+const LAB_DEBATE_GAP_MS = 200_000;
 const debateBlocks = (day: DailyRecord | null, now: number) => !!day && day.phase !== 'done' && day.status !== 'held' && day.protocol === DAILY_PROTOCOL && (day.nextAttemptAt ?? 0) <= now + LAB_DEBATE_GAP_MS;
 const completed = (day: DailyRecord | null): CompletedDebate | null => day && day.phase === 'done' && day.status === 'complete' && isConversation(day) && day.case
   ? { id: day.id, protocol: day.protocol, case: day.case, posts: day.posts } : null;
+const isCharacterId = (value: string): value is CharacterId => (CHARACTER_IDS as readonly string[]).includes(value);
+const zeroResidentCounts = (): Record<CharacterId, number> =>
+  Object.fromEntries(CHARACTER_IDS.map(id => [id, 0])) as Record<CharacterId, number>;
 
 /** One community owns its daily editions and anonymous recommendations. Reading
  * never schedules cognition. The previous HabitatWorld remains separately stored. */
@@ -39,17 +45,19 @@ export class DebateForum extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS debate_external_usage (model TEXT NOT NULL, date TEXT NOT NULL, count INTEGER NOT NULL, PRIMARY KEY(model,date));
       CREATE TABLE IF NOT EXISTS debate_votes (day TEXT NOT NULL, reader TEXT NOT NULL, PRIMARY KEY(day,reader));
       CREATE TABLE IF NOT EXISTS debate_rate (key TEXT PRIMARY KEY, start INTEGER NOT NULL, count INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS debate_jury_votes (day TEXT NOT NULL, reader TEXT NOT NULL, pick TEXT NOT NULL, updated INTEGER NOT NULL, PRIMARY KEY(day, reader));
+      CREATE TABLE IF NOT EXISTS lab_mystery_guesses (date TEXT NOT NULL, reader TEXT NOT NULL, guess TEXT NOT NULL, correct INTEGER NOT NULL, updated INTEGER NOT NULL, PRIMARY KEY(date, reader));
     `);
     this.lab = new LabStore(ctx.storage.sql);
   }
   /** One provider ledger for debate, Lab and registered external usage. */
-  private usage(model: GeminiModel, quotaDay: string) {
+  private usage(model: string, quotaDay: string) {
     const debate = this.sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM debate_attempts WHERE model=? AND quota_day=?', model, quotaDay).one().count;
     const external = this.sql.exec<{ count: number }>('SELECT count FROM debate_external_usage WHERE model=? AND date=?', model, quotaDay).toArray()[0]?.count ?? 0;
     return debate + this.lab.used(model, quotaDay) + external;
   }
   /** Shared pacing: dispatch starts in the last minute, across both ledgers. */
-  private recentStarts(model: GeminiModel, now: number) {
+  private recentStarts(model: string, now: number) {
     return [...this.sql.exec<{ started: number }>('SELECT started FROM debate_attempts WHERE model=? AND started>?', model, now - 60_000).toArray().map(r => r.started),
       ...this.lab.starts(model, now - 60_000)].sort((a, b) => a - b);
   }
@@ -65,9 +73,28 @@ export class DebateForum extends DurableObject<Env> {
     const row = this.sql.exec<{ body: string }>('SELECT body FROM debate_days WHERE id=?', id).toArray()[0];
     return row ? JSON.parse(row.body) as DailyRecord : null;
   }
-  private history(except?: string): DailyCase[] {
-    return this.sql.exec<{ body: string }>('SELECT body FROM debate_days WHERE id<>? ORDER BY id DESC LIMIT 24', except ?? '').toArray()
-      .map(r => JSON.parse(r.body) as DailyRecord).reverse().flatMap(d => d.case ? [d.case] : []);
+  private history(except?: string, domain?: string): DailyCase[] {
+    const recentRows = this.sql.exec<{ id: string; body: string }>(
+      'SELECT id, body FROM debate_days WHERE id<>? ORDER BY id DESC LIMIT 60',
+      except ?? '',
+    ).toArray();
+    const byId = new Map<string, DailyRecord>();
+    for (const row of recentRows) byId.set(row.id, JSON.parse(row.body) as DailyRecord);
+    if (domain && recentRows.length >= 60) {
+      const sameDomain = this.sql.exec<{ id: string; body: string }>(
+        "SELECT id, body FROM debate_days WHERE id<>? AND json_extract(body,'$.domain')=? ORDER BY id DESC LIMIT 24",
+        except ?? '',
+        domain,
+      ).toArray();
+      const olderDomain = sameDomain.filter(r => !byId.has(r.id)).slice(0, 12);
+      if (olderDomain.length) {
+        const merged = new Map<string, DailyRecord>();
+        for (const row of olderDomain) merged.set(row.id, JSON.parse(row.body) as DailyRecord);
+        for (const row of recentRows.slice(0, 60 - olderDomain.length)) merged.set(row.id, JSON.parse(row.body) as DailyRecord);
+        return [...merged.values()].sort((a, b) => a.id.localeCompare(b.id)).flatMap(d => d.case ? [d.case] : []);
+      }
+    }
+    return [...byId.values()].sort((a, b) => a.id.localeCompare(b.id)).flatMap(d => d.case ? [d.case] : []);
   }
   getEdition(id: string) {
     const row = this.sql.exec<{ body: string; recommendations: number }>('SELECT body,recommendations FROM debate_days WHERE id=?', id).toArray()[0];
@@ -86,6 +113,119 @@ export class DebateForum extends DurableObject<Env> {
     if (!edition) return null;
     return { recommended: this.sql.exec('SELECT 1 FROM debate_votes WHERE day=? AND reader=?', id, reader).toArray().length > 0,
       recommendations: edition.recommendations };
+  }
+  getJuryVote(id: string, reader: string): HumanJuryVote | null {
+    const exists = this.sql.exec<{ id: string }>('SELECT id FROM debate_days WHERE id=?', id).toArray()[0];
+    if (!exists) return null;
+    const mine = this.sql.exec<{ pick: string }>('SELECT pick FROM debate_jury_votes WHERE day=? AND reader=?', id, reader).toArray()[0];
+    const myPick = mine && isCharacterId(mine.pick) ? mine.pick : null;
+    const counts = zeroResidentCounts();
+    let total = 0;
+    for (const row of this.sql.exec<{ pick: string; count: number }>('SELECT pick, COUNT(*) AS count FROM debate_jury_votes WHERE day=? GROUP BY pick', id).toArray()) {
+      if (isCharacterId(row.pick)) {
+        counts[row.pick] = row.count;
+        total += row.count;
+      }
+    }
+    return { myPick, counts, total };
+  }
+  setJuryVote(id: string, reader: string, pick: CharacterId | null, network: string): HumanJuryVote | { error: string } {
+    humanJurySubmitSchema.parse({ pick });
+    return this.ctx.storage.transactionSync(() => {
+      const day = this.day(id);
+      if (!day?.case || (isConversation(day) ? day.status !== 'complete' : day.posts.length !== 12)) return { error: 'not_ready' };
+      const current = this.getJuryVote(id, reader)!;
+      if (current.myPick === pick) return current;
+      const now = Date.now();
+      if (!this.rate('reader:' + reader, now, 20, 60_000) || !this.rate('network:' + network, now, 80, 3_600_000)) return { error: 'rate_limited' };
+      if (pick === null) this.sql.exec('DELETE FROM debate_jury_votes WHERE day=? AND reader=?', id, reader);
+      else this.sql.exec(
+        'INSERT INTO debate_jury_votes(day,reader,pick,updated) VALUES(?,?,?,?) ON CONFLICT(day,reader) DO UPDATE SET pick=excluded.pick,updated=excluded.updated',
+        id, reader, pick, now,
+      );
+      this.sql.exec('DELETE FROM debate_rate WHERE start<?', now - 86_400_000);
+      return this.getJuryVote(id, reader)!;
+    });
+  }
+  private mysteryCulprit(date: string): CharacterId | null {
+    const run = this.lab.run(date + '/mystery')
+      ?? this.sql.exec<{ body: string }>("SELECT body FROM lab_runs WHERE experiment='mystery' AND date=? ORDER BY id ASC LIMIT 1", date)
+        .toArray().map(r => JSON.parse(r.body) as LabRun)[0] ?? null;
+    if (!run) return null;
+    const puzzle = puzzleSchema.safeParse(run.input);
+    return puzzle.success ? puzzle.data.culprit : null;
+  }
+  getMysteryGuess(date: string, reader: string): HumanMysteryStats | null {
+    if (!this.mysteryCulprit(date)) return null;
+    const mine = this.sql.exec<{ guess: string }>('SELECT guess FROM lab_mystery_guesses WHERE date=? AND reader=?', date, reader).toArray()[0];
+    const myGuess = mine && isCharacterId(mine.guess) ? mine.guess : null;
+    const guesses = zeroResidentCounts();
+    let total = 0, solved = 0;
+    for (const row of this.sql.exec<{ guess: string; count: number; solved: number | null }>(
+      'SELECT guess, COUNT(*) AS count, SUM(correct) AS solved FROM lab_mystery_guesses WHERE date=? GROUP BY guess',
+      date,
+    ).toArray()) {
+      if (isCharacterId(row.guess)) {
+        guesses[row.guess] = row.count;
+        total += row.count;
+        solved += Number(row.solved ?? 0);
+      }
+    }
+    return { myGuess, solved, total, guesses };
+  }
+  setMysteryGuess(date: string, reader: string, guess: CharacterId | null, network: string): HumanMysteryStats | { error: string } {
+    humanMysterySubmitSchema.parse({ guess });
+    return this.ctx.storage.transactionSync(() => {
+      const culprit = this.mysteryCulprit(date);
+      if (!culprit) return { error: 'not_ready' };
+      const current = this.getMysteryGuess(date, reader)!;
+      if (current.myGuess === guess) return current;
+      const now = Date.now();
+      if (!this.rate('reader:' + reader, now, 20, 60_000) || !this.rate('network:' + network, now, 80, 3_600_000)) return { error: 'rate_limited' };
+      if (guess === null) this.sql.exec('DELETE FROM lab_mystery_guesses WHERE date=? AND reader=?', date, reader);
+      else this.sql.exec(
+        'INSERT INTO lab_mystery_guesses(date,reader,guess,correct,updated) VALUES(?,?,?,?,?) ON CONFLICT(date,reader) DO UPDATE SET guess=excluded.guess,correct=excluded.correct,updated=excluded.updated',
+        date, reader, guess, guess === culprit ? 1 : 0, now,
+      );
+      this.sql.exec('DELETE FROM debate_rate WHERE start<?', now - 86_400_000);
+      return this.getMysteryGuess(date, reader)!;
+    });
+  }
+  getHumanSummary(): HumanSummary {
+    const picks = zeroResidentCounts();
+    const voteRows = this.sql.exec<{ day: string; pick: string }>('SELECT day, pick FROM debate_jury_votes').toArray();
+    const days = new Set<string>();
+    const winnersByDay = new Map<string, CharacterId[] | null>();
+    let juryVotes = 0, agreedWithAi = 0, comparedWithAi = 0;
+    for (const row of voteRows) {
+      if (!isCharacterId(row.pick)) continue;
+      picks[row.pick]++;
+      juryVotes++;
+      days.add(row.day);
+      let winners = winnersByDay.get(row.day);
+      if (winners === undefined) {
+        const verdictRun = this.lab.run(row.day + '/verdict');
+        const parsed = verdictRun ? verdictResultSchema.safeParse(verdictRun.result) : null;
+        winners = parsed?.success && parsed.data.winners.length ? parsed.data.winners : null;
+        winnersByDay.set(row.day, winners);
+      }
+      if (winners) {
+        comparedWithAi++;
+        if (winners.includes(row.pick)) agreedWithAi++;
+      }
+    }
+    const mystery = this.sql.exec<{ total: number; solved: number | null }>(
+      'SELECT COUNT(*) AS total, SUM(correct) AS solved FROM lab_mystery_guesses',
+    ).one();
+    return {
+      juryVotes,
+      juryDebates: days.size,
+      agreedWithAi,
+      comparedWithAi,
+      picks,
+      mysterySolved: Number(mystery.solved ?? 0),
+      mysteryTotal: mystery.total,
+    };
   }
   /** Limits anonymous writes; buckets contain keyed hashes, never raw IPs. */
   private rate(key: string, now: number, cap: number, window: number) {
@@ -149,7 +289,9 @@ export class DebateForum extends DurableObject<Env> {
   /* ---------- The Lab: stored reads, operator controls ---------- */
   private labSchedule(now = Date.now()) {
     const lab = this.lab.settings(), forum = this.settings();
-    return { enabled: forum.enabled && lab.enabled, model: forum.model, hourUtc: DAILY_HOUR_UTC, activatedOn: lab.activatedOn, today: labDate(now) };
+    const challengers = lab.challengers.filter(m => (m as string) !== forum.model);
+    const models = [forum.model, ...challengers];
+    return { enabled: forum.enabled && lab.enabled, model: forum.model, hourUtc: DAILY_HOUR_UTC, activatedOn: lab.activatedOn, today: labDate(now), challengers, models };
   }
   private debateStatus(date: string) { const day = this.day(date); return day ? { status: publicDay(day, 0).status } : null; }
   getLabDay(experiment: LabExperiment, date: string) {
@@ -161,6 +303,43 @@ export class DebateForum extends DurableObject<Env> {
       latest: Object.fromEntries(LAB_EXPERIMENTS.map(e => [e, this.lab.dates(e)[0] ?? null])) };
   }
   getLabHistory(experiment: LabExperiment) { return { experiment, runs: this.lab.history(experiment), schedule: this.labSchedule() }; }
+  getLabSummary(): LabSummary {
+    const schedule = this.labSchedule();
+    const allRuns = this.lab.allRuns();
+    const acceptedRuns = allRuns.filter(r => r.units.some(u => u.status === 'accepted'));
+    const isChallenger = (model: string) => Number((LAB_CHALLENGER_MODELS as readonly string[]).includes(model));
+    const ordered = [...acceptedRuns].sort(
+      (a, b) => isChallenger(a.model) - isChallenger(b.model) || b.date.localeCompare(a.date)
+        || b.createdAt - a.createdAt || a.model.localeCompare(b.model),
+    );
+    const models = [...new Set(ordered.map(r => r.model))];
+    const primaryModel = models.includes(schedule.model) ? schedule.model : models[0] ?? null;
+    const dates = [...new Set(acceptedRuns.map(r => r.date))].sort();
+    const totalAnswers = acceptedRuns.reduce((sum, r) => sum + r.units.filter(u => u.status === 'accepted').length, 0);
+    let heads = 0, valid = 0;
+    if (primaryModel) {
+      for (const run of allRuns) {
+        if (run.experiment !== 'coin' || run.model !== primaryModel) continue;
+        for (const unit of run.units) {
+          if (unit.condition !== 'neutral' || unit.status !== 'accepted') continue;
+          const parsed = coinOutputSchema.safeParse(unit.output);
+          if (!parsed.success) continue;
+          valid++;
+          if (parsed.data.result === 'heads') heads++;
+        }
+      }
+    }
+    return labSummarySchema.parse({
+      schedule,
+      models,
+      primaryModel,
+      totalAnswers,
+      totalDays: dates.length,
+      since: dates[0] ?? null,
+      coinTeaser: { heads, valid, model: primaryModel },
+      human: this.getHumanSummary(),
+    });
+  }
   async configureLab(raw: unknown) {
     const settings = this.lab.configure(raw, labDate(Date.now()));
     await this.reconcile();
@@ -199,23 +378,40 @@ export class DebateForum extends DurableObject<Env> {
    * false without dispatching when nothing is due or a guard applies. */
   private async labStep(now: number, debate: DailyRecord | null): Promise<boolean> {
     if (!this.lab.settings().enabled || debateBlocks(debate, now)) return false;
-    const date = labDate(now), next = this.lab.next(date, now);
-    if (!next) return false;
-    const { run, unitId } = next, model = run.model as GeminiModel, quotaDay = quotaDate(now);
-    // Keep the debate's full remaining attempt budget in reserve for today.
-    const reserve = debate && debate.phase !== 'done' && debate.status !== 'held'
-      ? Math.max(0, MAX_DAY_ATTEMPTS - this.sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM debate_attempts WHERE day=?', debate.id).one().count) : 0;
-    const minute = this.recentStarts(model, now);
-    // Daily capacity is a public, explained wait; per-minute pacing is routine.
-    if (this.usage(model, quotaDay) + reserve >= modelDailyCap(model)) { run.nextAttemptAt = nextQuotaDay(now) + 1000; run.reason = 'quota_wait'; this.lab.save(run); return false; }
-    if (minute.length >= 3) { run.nextAttemptAt = minute[0]! + 61_000; this.lab.save(run); return false; }
+    const date = labDate(now), quotaDay = quotaDate(now);
+    const skippedModels = new Set<string>();
+    let selected: { run: LabRun; unitId: string } | null = null;
+    for (let guard = 0; guard < 20; guard++) {
+      const candidate = this.lab.next(date, now);
+      if (!candidate || skippedModels.has(candidate.run.model)) break;
+      const model = candidate.run.model;
+      // Keep the debate's full remaining attempt budget in reserve for today (same model only).
+      const reserve = debate && debate.phase !== 'done' && debate.status !== 'held' && debate.model === model
+        ? Math.max(0, MAX_DAY_ATTEMPTS - this.sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM debate_attempts WHERE day=?', debate.id).one().count) : 0;
+      const minute = this.recentStarts(model, now);
+      // Daily capacity is a public, explained wait; per-minute pacing is routine.
+      if (this.usage(model, quotaDay) + reserve >= labModelDailyCap(model)) {
+        this.lab.deferModel(date, model, nextQuotaDay(now) + 1000, 'quota_wait');
+        skippedModels.add(model);
+        continue;
+      }
+      if (minute.length >= 3) {
+        this.lab.deferModel(date, model, minute[0]! + 61_000, null);
+        skippedModels.add(model);
+        continue;
+      }
+      selected = candidate;
+      break;
+    }
+    if (!selected) return false;
+    const { run, unitId } = selected, model = run.model;
     const unit = run.units.find(u => u.id === unitId)!;
     const prompt = promptFor(run, unit, run.experiment === 'verdict' ? completed(this.day(run.date)) : null);
     const digest = await digestOf(prompt);
     if (run.reason === 'quota_wait') { run.reason = null; this.lab.save(run); }
     const attempt = this.lab.reserve(run, unitId, quotaDay, now, prompt, digest);
     await this.wake(attempt.deadline);
-    const result = await runGemini({ apiKey: this.env.GEMINI_API_KEY, prompt, model, timeoutMs: 150_000 });
+    const result = await runLabModel({ env: this.env, model, prompt, timeoutMs: 150_000 });
     this.lab.saveResult(attempt.id, result);
     this.ctx.storage.transactionSync(() => this.lab.settle(attempt, result, Date.now()));
     this.lab.retain(now);
@@ -223,14 +419,14 @@ export class DebateForum extends DurableObject<Env> {
     return true;
   }
   private settleLab(attempt: LabAttempt, now: number) {
-    this.ctx.storage.transactionSync(() => this.lab.settle(attempt, attempt.result ? JSON.parse(attempt.result) as GeminiResult : unknownResult(attempt.model), now));
+    this.ctx.storage.transactionSync(() => this.lab.settle(attempt, attempt.result ? JSON.parse(attempt.result) as LabModelResult : unknownLabResult(attempt.model), now));
   }
   private settle(attempt: Attempt, result: GeminiResult) {
     this.ctx.storage.transactionSync(() => {
       const stored = this.sql.exec<{ state: string }>('SELECT state FROM debate_attempts WHERE id=?', attempt.id).toArray()[0];
       if (!stored || stored.state === 'applied') return;
       const day = this.day(attempt.day);
-      const history = this.history(attempt.day);
+      const history = this.history(attempt.day, day?.domain);
       const task = day?.protocol === DAILY_PROTOCOL ? nextDailyTask(day, history) : null;
       if(day && day.protocol!==DAILY_PROTOCOL){day.status='held';day.heldReason='protocol_changed';day.nextAttemptAt=null;this.save(day);}
       else if (day && task?.id === attempt.task) this.save(applyDailyResult(day, task, result, history, Date.now()).day);
@@ -261,7 +457,7 @@ export class DebateForum extends DurableObject<Env> {
       if (await this.labStep(now, day)) return;
       await this.reconcile(); return;
     }
-    const history = this.history(date);
+    const history = this.history(date, day.domain);
     const task = nextDailyTask(day, history);
     if (!task) { await this.reconcile(); return; }
     const count = this.sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM debate_attempts WHERE day=?', date).one().count;

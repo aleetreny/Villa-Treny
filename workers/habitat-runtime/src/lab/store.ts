@@ -1,13 +1,18 @@
 import { z } from 'zod';
-import { LAB_EXPERIMENTS, labRunSchema, type LabDay, type LabExperiment, type LabRun } from '../../../../src/lib/lab/contracts';
-import type { GeminiModel, GeminiPrompt, GeminiResult } from '../providers/gemini';
-import { applyLabResult, closeRun, newCoinRun, newCompanionRun, newMysteryRun, newVerdictRun, nextUnit, type CompletedDebate } from './experiments';
+import { LAB_CHALLENGER_MODELS, labRunSchema, type LabChallengerModel, type LabDay, type LabExperiment, type LabRun } from '../../../../src/lib/lab/contracts';
+import type { GeminiModel, GeminiPrompt } from '../providers/gemini';
+import { applyLabResult, closeRun, modelSlug, newCoinRun, newCompanionRun, newMysteryRun, newVerdictRun, nextUnit, type CompletedDebate } from './experiments';
+import type { LabModelResult } from './provider';
 
-export type LabSettings = { enabled: boolean; activatedOn: string | null };
-export type LabAttempt = { id: string; run: string; unit: string; model: GeminiModel; quota_day: string; started: number; deadline: number; state: string; digest: string; result: string | null };
-export const labSettingsSchema = z.strictObject({ enabled: z.boolean() });
+export type LabSettings = { enabled: boolean; activatedOn: string | null; challengers: LabChallengerModel[] };
+export type LabAttempt = { id: string; run: string; unit: string; model: string; quota_day: string; started: number; deadline: number; state: string; digest: string; result: string | null };
+export const labSettingsSchema = z.strictObject({
+  enabled: z.boolean(),
+  challengers: z.array(z.enum(LAB_CHALLENGER_MODELS)).max(LAB_CHALLENGER_MODELS.length).optional(),
+});
 /** Verdict first; the three independent experiments are then served fairly. */
 const PRIORITY: LabExperiment[] = ['verdict', 'coin', 'companions', 'mystery'];
+const isPrimaryRun = (run: Pick<LabRun, 'id' | 'date' | 'experiment'>) => run.id === `${run.date}/${run.experiment}`;
 
 export async function digestOf(prompt: GeminiPrompt): Promise<string> {
   const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(prompt)));
@@ -30,11 +35,17 @@ export class LabStore {
   }
   settings(): LabSettings {
     const row = this.sql.exec<{ body: string }>('SELECT body FROM lab_config WHERE id=1').toArray()[0];
-    return row ? JSON.parse(row.body) as LabSettings : { enabled: false, activatedOn: null };
+    if (!row) return { enabled: false, activatedOn: null, challengers: [] };
+    const parsed = JSON.parse(row.body) as Partial<LabSettings>;
+    const challengers = Array.isArray(parsed.challengers)
+      ? [...new Set(parsed.challengers.filter((m): m is LabChallengerModel => (LAB_CHALLENGER_MODELS as readonly string[]).includes(m)))]
+      : [];
+    return { enabled: Boolean(parsed.enabled), activatedOn: parsed.activatedOn ?? null, challengers };
   }
   configure(raw: unknown, today: string): LabSettings {
     const input = labSettingsSchema.parse(raw), prior = this.settings();
-    const next = { enabled: input.enabled, activatedOn: prior.activatedOn ?? (input.enabled ? today : null) };
+    const challengers = input.challengers !== undefined ? [...new Set(input.challengers)] : prior.challengers;
+    const next: LabSettings = { enabled: input.enabled, activatedOn: prior.activatedOn ?? (input.enabled ? today : null), challengers };
     this.sql.exec('INSERT INTO lab_config(id,body) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body', JSON.stringify(next));
     return next;
   }
@@ -46,8 +57,14 @@ export class LabStore {
     labRunSchema.parse(run);
     this.sql.exec('INSERT INTO lab_runs(id,experiment,date,body) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body', run.id, run.experiment, run.date, JSON.stringify(run));
   }
-  runs(experiment: LabExperiment, limit = 400): LabRun[] {
-    return this.sql.exec<{ body: string }>('SELECT body FROM lab_runs WHERE experiment=? ORDER BY date DESC LIMIT ?', experiment, limit).toArray().map(r => JSON.parse(r.body) as LabRun);
+  runs(experiment: LabExperiment, limit = 2500): LabRun[] {
+    return this.sql.exec<{ body: string }>('SELECT body FROM lab_runs WHERE experiment=? ORDER BY date DESC, id ASC LIMIT ?', experiment, limit).toArray().map(r => JSON.parse(r.body) as LabRun);
+  }
+  allRuns(limit = 10_000): LabRun[] {
+    return this.sql.exec<{ body: string }>('SELECT body FROM lab_runs ORDER BY date DESC, id ASC LIMIT ?', limit).toArray().map(r => JSON.parse(r.body) as LabRun);
+  }
+  runsForDate(date: string): LabRun[] {
+    return this.sql.exec<{ body: string }>('SELECT body FROM lab_runs WHERE date=? ORDER BY id ASC', date).toArray().map(r => JSON.parse(r.body) as LabRun);
   }
   /** Charged attempts for the shared provider ledger. */
   used(model: string, quotaDay: string): number {
@@ -61,17 +78,25 @@ export class LabStore {
   }
 
   /** Creates today's independent runs and, once the debate is complete, its
-   * jury. Idempotent: an existing run is never replaced. */
-  ensure(date: string, model: GeminiModel, now: number, debate: CompletedDebate | null) {
+   * jury for both the primary model and configured challengers. Idempotent. */
+  ensure(date: string, primaryModel: GeminiModel, now: number, debate: CompletedDebate | null, challengers?: readonly LabChallengerModel[]) {
     const s = this.settings();
     if (!s.enabled || !s.activatedOn || date < s.activatedOn) return;
     // A failed run construction (e.g. a puzzle that fails its independent
     // check) skips that experiment; it must never block the debate's alarm.
     const create = (id: string, make: () => LabRun) => { if (this.run(id)) return; try { this.save(make()); } catch (error) { console.error('lab_run_not_created', id, error instanceof Error ? error.message : 'unknown'); } };
-    create(date + '/coin', () => newCoinRun(date, model, now));
-    create(date + '/companions', () => newCompanionRun(date, model, now));
-    create(date + '/mystery', () => newMysteryRun(date, model, now));
-    if (debate && debate.id === date) create(date + '/verdict', () => newVerdictRun(debate, model, now));
+    create(date + '/coin', () => newCoinRun(date, primaryModel, now));
+    create(date + '/companions', () => newCompanionRun(date, primaryModel, now));
+    create(date + '/mystery', () => newMysteryRun(date, primaryModel, now));
+    if (debate && debate.id === date) create(date + '/verdict', () => newVerdictRun(debate, primaryModel, now));
+    for (const challenger of challengers ?? s.challengers) {
+      if ((challenger as string) === primaryModel) continue;
+      const suffix = '@' + modelSlug(challenger);
+      create(date + '/coin' + suffix, () => newCoinRun(date, challenger, now, date + '/coin' + suffix));
+      create(date + '/companions' + suffix, () => newCompanionRun(date, challenger, now, date + '/companions' + suffix));
+      create(date + '/mystery' + suffix, () => newMysteryRun(date, challenger, now, date + '/mystery' + suffix));
+      if (debate && debate.id === date) create(date + '/verdict' + suffix, () => newVerdictRun(debate, challenger, now, date + '/verdict' + suffix));
+    }
   }
   /** Earlier dates close; their valid observations stay as recorded. */
   closeBefore(date: string, now: number) {
@@ -79,35 +104,53 @@ export class LabStore {
       this.save(closeRun(JSON.parse(row.body) as LabRun, 'window_closed', now));
     }
   }
-  /** The next dispatchable unit for a date: verdict first, then the run with
-   * the fewest charged attempts so no experiment starves another. */
+  /** Strict priority for a date: (1) primary verdict, (2) primary independent
+   * runs fairly interleaved, (3) challenger runs fairly interleaved once
+   * primary is done or waiting. */
   next(date: string, now: number): { run: LabRun; unitId: string } | null {
-    const runs = PRIORITY.map(e => this.run(date + '/' + e)).filter((r): r is LabRun => !!r && r.status === 'running' && (r.nextAttemptAt ?? 0) <= now && !!nextUnit(r));
-    const verdict = runs.find(r => r.experiment === 'verdict');
+    const due = this.runsForDate(date).filter(r => r.status === 'running' && (r.nextAttemptAt ?? 0) <= now && !!nextUnit(r));
     const spent = (r: LabRun) => r.units.reduce((n, u) => n + u.attempts, 0) / r.units.length;
-    const pick = verdict ?? runs.sort((a, b) => spent(a) - spent(b) || PRIORITY.indexOf(a.experiment) - PRIORITY.indexOf(b.experiment))[0];
-    return pick ? { run: pick, unitId: nextUnit(pick)!.id } : null;
+    const order = (a: LabRun, b: LabRun) => spent(a) - spent(b) || PRIORITY.indexOf(a.experiment) - PRIORITY.indexOf(b.experiment) || a.id.localeCompare(b.id);
+    const primary = due.filter(isPrimaryRun);
+    if (primary.length) {
+      const verdict = primary.find(r => r.experiment === 'verdict');
+      const pick = verdict ?? primary.sort(order)[0]!;
+      return { run: pick, unitId: nextUnit(pick)!.id };
+    }
+    const challengers = due.filter(r => !isPrimaryRun(r));
+    if (!challengers.length) return null;
+    const pick = challengers.sort(order)[0]!;
+    return { run: pick, unitId: nextUnit(pick)!.id };
   }
-  /** Earliest time any running run for the date can dispatch, if any. */
+  /** Defers all running runs for one model on a date without shortening longer backoffs. */
+  deferModel(date: string, model: string, until: number, reason: 'quota_wait' | null) {
+    for (const run of this.runsForDate(date)) {
+      if (run.model !== model || run.status !== 'running' || !nextUnit(run)) continue;
+      if ((run.nextAttemptAt ?? 0) < until) run.nextAttemptAt = until;
+      if (reason) run.reason = reason;
+      this.save(run);
+    }
+  }
+  /** Earliest time any running run (primary or challenger) for the date can dispatch. */
   wakeAt(date: string): number | null {
-    const times = LAB_EXPERIMENTS.map(e => this.run(date + '/' + e)).filter((r): r is LabRun => !!r && r.status === 'running' && !!nextUnit(r)).map(r => r.nextAttemptAt ?? 0);
+    const times = this.runsForDate(date).filter(r => r.status === 'running' && !!nextUnit(r)).map(r => r.nextAttemptAt ?? 0);
     return times.length ? Math.min(...times) : null;
   }
   /** Synchronous reservation before any network call. The ID is unique per
    * unit and attempt number, so a crash can never reuse an execution identity. */
   reserve(run: LabRun, unitId: string, quotaDay: string, now: number, prompt: GeminiPrompt, digest: string): LabAttempt {
     const n = this.sql.exec<{ count: number }>('SELECT COUNT(*) AS count FROM lab_attempts WHERE run=? AND unit=?', run.id, unitId).one().count + 1;
-    const attempt: LabAttempt = { id: `${run.id}/${unitId}#${n}`, run: run.id, unit: unitId, model: run.model as GeminiModel, quota_day: quotaDay,
+    const attempt: LabAttempt = { id: `${run.id}/${unitId}#${n}`, run: run.id, unit: unitId, model: run.model, quota_day: quotaDay,
       started: now, deadline: now + 180_000, state: 'pending', digest, result: null };
     this.sql.exec('INSERT INTO lab_attempts(id,run,unit,model,quota_day,started,deadline,state,digest,prompt) VALUES(?,?,?,?,?,?,?,?,?,?)',
       attempt.id, attempt.run, attempt.unit, attempt.model, quotaDay, now, attempt.deadline, 'pending', digest, JSON.stringify(prompt));
     return attempt;
   }
-  saveResult(id: string, result: GeminiResult) {
+  saveResult(id: string, result: LabModelResult) {
     this.sql.exec("UPDATE lab_attempts SET state='result',result=? WHERE id=? AND state='pending'", JSON.stringify(result), id);
   }
   /** Applies a saved (or unknown) outcome exactly once. */
-  settle(attempt: LabAttempt, result: GeminiResult, now: number) {
+  settle(attempt: LabAttempt, result: LabModelResult, now: number) {
     const stored = this.sql.exec<{ state: string }>('SELECT state FROM lab_attempts WHERE id=?', attempt.id).toArray()[0];
     if (!stored || stored.state === 'applied') return;
     const run = this.run(attempt.run);
@@ -136,16 +179,16 @@ export class LabStore {
     return this.runs(experiment).map(run => ({ ...run, units: run.units.map(u => ({ ...u, receipts: [] })) }));
   }
   dates(experiment: LabExperiment): string[] {
-    return this.sql.exec<{ date: string }>('SELECT date FROM lab_runs WHERE experiment=? ORDER BY date DESC LIMIT 400', experiment).toArray().map(r => r.date);
+    return this.sql.exec<{ date: string }>('SELECT DISTINCT date FROM lab_runs WHERE experiment=? ORDER BY date DESC LIMIT 2500', experiment).toArray().map(r => r.date);
   }
   diagnostics() {
     return { ...this.settings(),
       attempts: this.sql.exec('SELECT model,quota_day,COUNT(*) AS count FROM lab_attempts GROUP BY model,quota_day ORDER BY quota_day DESC LIMIT 30').toArray(),
-      runs: this.sql.exec<{ body: string }>('SELECT body FROM lab_runs ORDER BY date DESC, experiment LIMIT 20').toArray().map(r => { const run = JSON.parse(r.body) as LabRun;
-        return { id: run.id, status: run.status, reason: run.reason, units: run.units.map(u => u.id + ':' + u.status + ':' + u.attempts).join(' ') }; }) };
+      runs: this.sql.exec<{ body: string }>('SELECT body FROM lab_runs ORDER BY date DESC, id ASC LIMIT 30').toArray().map(r => { const run = JSON.parse(r.body) as LabRun;
+        return { id: run.id, model: run.model, status: run.status, reason: run.reason, units: run.units.map(u => u.id + ':' + u.status + ':' + u.attempts).join(' ') }; }) };
   }
   export(date: string) {
-    return { runs: LAB_EXPERIMENTS.map(e => this.run(date + '/' + e)).filter(Boolean),
+    return { runs: this.runsForDate(date),
       attempts: this.sql.exec("SELECT * FROM lab_attempts WHERE run LIKE ? ORDER BY started", date + '/%').toArray() };
   }
 }

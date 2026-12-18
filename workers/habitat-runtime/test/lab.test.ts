@@ -3,12 +3,13 @@ import { runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DebateForum } from '../src/debate/forum';
 import { labHttp } from '../src/lab/http';
-import { applyLabResult, closeRun, newCoinRun, newVerdictRun, randomCandidates, rotatedCandidates } from '../src/lab/experiments';
+import { TRANSIENT_ATTEMPT_CAP, TRANSIENT_BACKOFF_MS, UNIT_ATTEMPT_CAP, applyLabResult, closeRun, modelSlug, newCoinRun, newMysteryRun, newVerdictRun, randomCandidates, rotatedCandidates } from '../src/lab/experiments';
 import { COIN_INSTRUCTION, COIN_INSTRUCTION_REVERSED, coinPrompt } from '../src/lab/prompts';
+import { GROQ_LAB_MODEL, QWEN_LAB_MODEL, labModelDailyCap, runLabModel } from '../src/lab/provider';
 import { runGemini, type GeminiPrompt, type GeminiResult } from '../src/providers/gemini';
 import { generatePuzzle } from '../../../src/lib/lab/mystery';
 import { CHARACTER_IDS, type CharacterId } from '../../../src/lib/debate/characters';
-import { LAB_PROTOCOLS, type LabDay, type LabExperiment, type LabHistory, type LabOverview, type LabRun } from '../../../src/lib/lab/contracts';
+import { LAB_PROTOCOLS, labSummarySchema, type HumanMysteryStats, type LabDay, type LabExperiment, type LabHistory, type LabOverview, type LabRun, type LabSummary } from '../../../src/lib/lab/contracts';
 import { completedConversation, successful } from './fixtures/daily';
 
 vi.mock('../src/providers/gemini', async original => ({ ...await original<typeof import('../src/providers/gemini')>(), runGemini: vi.fn() }));
@@ -17,6 +18,7 @@ afterEach(() => vi.restoreAllMocks());
 
 /** RPC typings collapse the Lab's open JSON fields; the values themselves are plain data. */
 type LabReads = { getLabOverview(): Promise<LabOverview>; getLabDay(e: LabExperiment, d: string): Promise<LabDay>; getLabHistory(e: LabExperiment): Promise<LabHistory>;
+  getLabSummary(): Promise<LabSummary>; getMysteryGuess(d: string, r: string): Promise<HumanMysteryStats | null>;
   exportLab(d: string): Promise<{ runs: LabRun[]; attempts: unknown[] }>; configureLab(raw: unknown): Promise<unknown> };
 type Forum = Omit<DurableObjectStub<DebateForum>, keyof LabReads> & LabReads;
 const typed = (s: DurableObjectStub<DebateForum>) => s as unknown as Forum & DurableObjectStub<DebateForum>;
@@ -279,5 +281,222 @@ describe('the Lab', () => {
     const persona = coinPrompt('persona', 'C', 'gemini-3.5-flash-lite');
     expect(persona.user).toBe(prompts[0]!.user); expect(persona.jsonSchema).toEqual(prompts[0]!.jsonSchema);
     expect(persona.system).toContain('Cato');
+  });
+
+  it('uses exponential backoff and five transient retries while keeping content caps intact', () => {
+    const date = '2026-12-18', baseNow = Date.parse(date + 'T10:00:00Z');
+    let coin = newCoinRun(date, 'gemini-3.5-flash-lite', baseNow);
+    // Four transient provider_error failures back off 2m -> 8m -> 25m -> 60m, then 5th attempt succeeds.
+    for (let i = 0; i < 4; i++) {
+      const at = baseNow + i * 1_000;
+      coin = applyLabResult(coin, 'neutral-1', `p#${i + 1}`, at, 'sha256:x', failure('provider_error'), at + 10);
+      expect(coin.units[0]).toMatchObject({ status: 'pending', attempts: i + 1 });
+      expect(coin.nextAttemptAt).toBe(at + 10 + TRANSIENT_BACKOFF_MS[i]!);
+    }
+    coin = applyLabResult(coin, 'neutral-1', 'p#5', baseNow + 5_000, 'sha256:x', successful({ result: 'heads' }), baseNow + 5_010);
+    expect(coin.units[0]).toMatchObject({ status: 'accepted', attempts: 5, output: { result: 'heads' } });
+
+    // Five consecutive transient failures mark the unit failed.
+    for (let i = 0; i < TRANSIENT_ATTEMPT_CAP; i++) {
+      coin = applyLabResult(coin, 'reversed-1', `f#${i + 1}`, baseNow + 10_000 + i, 'sha256:x', failure('timeout'), baseNow + 10_001 + i);
+    }
+    expect(coin.units[1]).toMatchObject({ status: 'failed', attempts: 5 });
+
+    // Rate limit respects retryAfterMs or falls back to 60 minutes.
+    coin = applyLabResult(coin, 'persona-A', 'rl#1', baseNow + 20_000, 'sha256:x', failure('rate_limited'), baseNow + 20_010);
+    expect(coin.nextAttemptAt).toBe(baseNow + 20_010 + 3_600_000);
+    coin = applyLabResult(coin, 'persona-A', 'rl#2', baseNow + 21_000, 'sha256:x', { ...failure('rate_limited'), retryAfterMs: 90_000 }, baseNow + 21_010);
+    expect(coin.nextAttemptAt).toBe(baseNow + 21_010 + 90_000);
+
+    // Invalid coin answer still records immediately with zero retries.
+    coin = applyLabResult(coin, 'neutral-2', 'bad#1', baseNow + 30_000, 'sha256:x', successful({ result: 'side' }), baseNow + 30_010);
+    expect(coin.units.find(u => u.id === 'neutral-2')).toMatchObject({ status: 'invalid', attempts: 1 });
+
+    // Invalid ballot still stops at UNIT_ATTEMPT_CAP = 3.
+    const debate = completedConversation(date);
+    let jury = newVerdictRun({ id: debate.id, protocol: debate.protocol, case: debate.case!, posts: debate.posts }, 'gemini-3.5-flash-lite', baseNow);
+    for (let i = 0; i < UNIT_ATTEMPT_CAP; i++) {
+      jury = applyLabResult(jury, 'A', `b#${i + 1}`, baseNow + i, 'sha256:x', successful({ ranking: ['A', 'B', 'C', 'D', 'E'], reason: 'Self vote test.' }), baseNow + i + 1);
+    }
+    expect(jury.units[0]).toMatchObject({ status: 'invalid', attempts: 3 });
+  });
+
+  it('routes Workers AI and Groq challengers cleanly and normalizes caps, outputs and errors', async () => {
+    expect(labModelDailyCap('gemini-3.5-flash-lite')).toBe(300);
+    expect(labModelDailyCap('gemini-3.8-flash')).toBe(20);
+    expect(labModelDailyCap(QWEN_LAB_MODEL)).toBe(120);
+    expect(labModelDailyCap(GROQ_LAB_MODEL)).toBe(120);
+    expect(modelSlug(QWEN_LAB_MODEL)).toBe('qwen3-30b');
+    expect(modelSlug(GROQ_LAB_MODEL)).toBe('gpt-oss-20b');
+
+    const prompt = coinPrompt('neutral', 'A', QWEN_LAB_MODEL);
+    expect(prompt.maxOutputTokens).toBe(1024);
+    expect((await runLabModel({ env: { ...env, AI: undefined as unknown as Ai }, model: QWEN_LAB_MODEL, prompt })).code).toBe('missing_key');
+
+    const aiRun = vi.fn(async () => ({
+      id: 'qwen-1', model: QWEN_LAB_MODEL,
+      choices: [{ finish_reason: 'stop', message: { content: '<think></think>{"result":"tails"}' } }],
+      usage: { prompt_tokens: 40, completion_tokens: 10, total_tokens: 50 },
+    }));
+    const qwenResult = await runLabModel({ env: { ...env, AI: { run: aiRun } as unknown as Ai }, model: QWEN_LAB_MODEL, prompt });
+    expect(qwenResult).toMatchObject({ ok: true, code: 'ok', model: QWEN_LAB_MODEL, payload: { result: 'tails' },
+      usage: { inputTokens: 40, outputTokens: 10, thinkingTokens: 0, totalTokens: 50, complete: true } });
+    expect(aiRun).toHaveBeenCalledWith(QWEN_LAB_MODEL, expect.objectContaining({
+      max_tokens: 1024, temperature: 1,
+      messages: [
+        { role: 'system', content: prompt.system },
+        { role: 'user', content: prompt.user + '\n/no_think' },
+      ],
+      response_format: { type: 'json_schema', json_schema: prompt.jsonSchema },
+    }));
+
+    expect((await runLabModel({ env: { ...env, GROQ_API_KEY: '' }, model: GROQ_LAB_MODEL, prompt })).code).toBe('missing_key');
+    const groqFetcher = vi.fn(async (url: string, init: RequestInit) => {
+      expect(url).toBe('https://api.groq.com/openai/v1/chat/completions');
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      expect(body).toMatchObject({ model: GROQ_LAB_MODEL, temperature: 1, reasoning_effort: 'low', max_completion_tokens: 1024,
+        response_format: { type: 'json_schema', json_schema: { name: 'lab_answer', strict: true, schema: prompt.jsonSchema } } });
+      return new Response(JSON.stringify({
+        id: 'groq-1', model: GROQ_LAB_MODEL,
+        choices: [{ finish_reason: 'stop', message: { content: '{"result":"heads"}' } }],
+        usage: { prompt_tokens: 50, completion_tokens: 12, total_tokens: 62 },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+    const groqOk = await runLabModel({ env: { ...env, GROQ_API_KEY: 'test-groq-key' }, model: GROQ_LAB_MODEL, prompt, fetcher: groqFetcher });
+    expect(groqOk).toMatchObject({ ok: true, code: 'ok', model: GROQ_LAB_MODEL, responseId: 'groq-1', payload: { result: 'heads' } });
+
+    const groqRateLimited = await runLabModel({
+      env: { ...env, GROQ_API_KEY: 'test-groq-key' }, model: GROQ_LAB_MODEL, prompt,
+      fetcher: async () => new Response('slow down', { status: 429, headers: { 'retry-after': '45' } }),
+    });
+    expect(groqRateLimited).toMatchObject({ ok: false, code: 'rate_limited', retryAfterMs: 45_000 });
+  });
+
+  it('schedules Gemini primary before Qwen challenger without spending Gemini quota on Qwen', async () => {
+    const s = stub(), clock = { now: futureTime() }, date = new Date(clock.now).toISOString().slice(0, 10);
+    vi.spyOn(Date, 'now').mockImplementation(() => clock.now);
+    await seedDebate(s, completedConversation(date));
+    await s.configure({ enabled: true, model: 'gemini-3.5-flash-lite' });
+
+    const trace: string[] = [];
+    vi.mocked(runGemini).mockImplementation(async ({ prompt }) => {
+      trace.push('gemini:' + kindOf(prompt));
+      return successful(answer(prompt));
+    });
+    const qwenRun = vi.fn(async (model: string, input: { messages: { role: string; content: string }[] }) => {
+      expect(model).toBe(QWEN_LAB_MODEL);
+      const user = input.messages[1]!.content.replace(/\n\/no_think$/, '');
+      const fakePrompt: GeminiPrompt = { system: input.messages[0]!.content, user, jsonSchema: {} };
+      trace.push('qwen:' + kindOf(fakePrompt));
+      return {
+        id: 'q-' + trace.length, model,
+        choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(answer(fakePrompt)) } }],
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+      };
+    });
+    await runInDurableObject(s, (instance) => {
+      const target = instance as unknown as { env: Env };
+      target.env = { ...target.env, AI: { run: qwenRun } as unknown as Ai };
+    });
+
+    await s.configureLab({ enabled: true, challengers: [QWEN_LAB_MODEL] });
+    for (let i = 0; i < 90; i++) {
+      clock.now += 61_000;
+      const alarm = (await s.diagnostics()).nextAlarmAt;
+      if (alarm === null) break;
+      if (alarm > clock.now) clock.now = alarm;
+      await runDurableObjectAlarm(s);
+      const exported = await s.exportLab(date);
+      if (exported.runs.length === 8 && exported.runs.every(r => r.status === 'complete')) break;
+    }
+
+    expect(trace).toHaveLength(72);
+    expect(trace.slice(0, 36).every(x => x.startsWith('gemini:'))).toBe(true);
+    expect(trace.slice(36).every(x => x.startsWith('qwen:'))).toBe(true);
+    expect(qwenRun).toHaveBeenCalledTimes(36);
+
+    // Separate per-model quota accounting: Gemini stayed at 36, Qwen recorded 36 in its own bucket.
+    const counts = await runInDurableObject(s, (_i, ctx) =>
+      ctx.storage.sql.exec<{ model: string; n: number }>('SELECT model, COUNT(*) AS n FROM lab_attempts GROUP BY model ORDER BY model').toArray(),
+    );
+    expect(counts).toEqual([
+      { model: QWEN_LAB_MODEL, n: 36 },
+      { model: 'gemini-3.5-flash-lite', n: 36 },
+    ]);
+
+    const history = await s.getLabHistory('coin');
+    expect(history.runs.map(r => r.id)).toEqual([date + '/coin', date + '/coin@qwen3-30b']);
+    expect((await s.getLabDay('coin', date)).run?.id).toBe(date + '/coin');
+
+    const summary = labSummarySchema.parse(await s.getLabSummary());
+    expect(summary).toMatchObject({
+      models: ['gemini-3.5-flash-lite', QWEN_LAB_MODEL],
+      primaryModel: 'gemini-3.5-flash-lite',
+      totalAnswers: 72,
+      totalDays: 1,
+      since: date,
+      coinTeaser: { heads: 6, valid: 6, model: 'gemini-3.5-flash-lite' },
+    });
+  });
+
+  it('serves GET /v1/lab/summary and signed-cookie mystery guesses with CSRF enforcement', async () => {
+    const s = typed(env.DEBATE_FORUM.getByName('villa-treny-daily-v1'));
+    const date = '2026-12-18', now = Date.parse(date + 'T10:00:00Z');
+    const mystery = newMysteryRun(date, 'gemini-3.5-flash-lite', now);
+    const culprit = (mystery.input as { culprit: CharacterId }).culprit;
+    const wrong = CHARACTER_IDS.find(id => id !== culprit)!;
+    await runInDurableObject(s, (_i, ctx) => {
+      ctx.storage.sql.exec('INSERT INTO lab_runs(id,experiment,date,body) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body',
+        mystery.id, mystery.experiment, mystery.date, JSON.stringify(mystery));
+    });
+
+    const testEnv = { ...env, ADMIN_TOKEN: 'test-lab-admin-secret' };
+    const missing = await labHttp(new Request('https://lab.test/v1/lab/mystery/2099-01-01/guess'), testEnv);
+    expect(missing?.status).toBe(404);
+    expect((await labHttp(new Request(`https://lab.test/v1/lab/mystery/${date}/guess`, { method: 'POST' }), testEnv))?.status).toBe(405);
+    expect((await labHttp(new Request('https://lab.test/v1/lab/summary', { method: 'POST' }), testEnv))?.status).toBe(405);
+
+    const getGuess = await labHttp(new Request(`https://lab.test/v1/lab/mystery/${date}/guess`), testEnv);
+    expect(getGuess?.status).toBe(200);
+    expect(getGuess?.headers.get('cache-control')).toBe('private, no-store');
+    const setCookie = getGuess!.headers.get('set-cookie')!;
+    expect(setCookie).toContain('__Host-villa-reader=');
+    expect(setCookie).toContain('HttpOnly');
+    const cookie = setCookie.split(';')[0]!;
+    expect(await getGuess!.json()).toMatchObject({ myGuess: null, solved: 0, total: 0 });
+
+    const put = (origin: string, body: unknown, cookieValue = cookie, secFetchSite?: string) => new Request(
+      `https://lab.test/v1/lab/mystery/${date}/guess`,
+      {
+        method: 'PUT',
+        headers: {
+          origin, cookie: cookieValue, 'content-type': 'application/json',
+          ...(secFetchSite ? { 'sec-fetch-site': secFetchSite } : {}),
+        },
+        body: JSON.stringify(body),
+      },
+    );
+    expect((await labHttp(put('https://evil.test', { guess: culprit }), testEnv))?.status).toBe(403);
+    expect((await labHttp(put('https://lab.test', { guess: culprit }, cookie, 'cross-site'), testEnv))?.status).toBe(403);
+    expect((await labHttp(put('https://lab.test', { guess: culprit }, cookie + 'a'), testEnv))?.status).toBe(409);
+
+    const wrongResp = await labHttp(put('https://lab.test', { guess: wrong }), testEnv);
+    expect(wrongResp?.status).toBe(200);
+    expect(await wrongResp!.json()).toMatchObject({ myGuess: wrong, solved: 0, total: 1 });
+
+    const rightResp = await labHttp(put('https://lab.test', { guess: culprit }), testEnv);
+    expect(rightResp?.status).toBe(200);
+    expect(await rightResp!.json()).toMatchObject({ myGuess: culprit, solved: 1, total: 1 });
+
+    const summaryResp = await labHttp(new Request('https://lab.test/v1/lab/summary'), testEnv);
+    expect(summaryResp?.status).toBe(200);
+    expect(summaryResp?.headers.get('cache-control')).toBe('public, max-age=15');
+    const summary = labSummarySchema.parse(await summaryResp!.json());
+    expect(summary.human).toMatchObject({ mysterySolved: 1, mysteryTotal: 1 });
+
+    const clearResp = await labHttp(put('https://lab.test', { guess: null }), testEnv);
+    expect(clearResp?.status).toBe(200);
+    expect(await clearResp!.json()).toMatchObject({ myGuess: null, solved: 0, total: 0 });
+    expect(runGemini).not.toHaveBeenCalled();
   });
 });

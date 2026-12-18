@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { applyDailyResult, dailyRecordSchema, newDebate as newCurrentDebate, nextDailyTask, publicDay, replyTarget, turnOrder, verifyCompletedDay, conversationOrder } from '../src/debate/daily';
+import { conversationPrompt, dailyBrief, draftPrompt, editPrompt, highlightsPrompt, recentNames, rotatedSeeds } from '../src/debate/daily-prompts';
+import { CASE_SEEDS } from '../src/debate/daily-seeds';
+import { debateHttp } from '../src/debate/http';
 import { nextQuotaDay, quotaDate, unknownResult } from '../src/debate/budget';
 import { completedDay, completedConversation, sampleCase, payloadFor, successful, editorialOptions, openingParagraphs, replyParagraphs } from './fixtures/daily';
-import { CHARACTER_IDS } from '../../../src/lib/debate/characters';
-import { caseIssues, publicDebateSchema } from '../../../src/lib/debate/contracts';
+import { CHARACTER_IDS, type CharacterId } from '../../../src/lib/debate/characters';
+import { DAILY_DOMAINS, caseIssues, isRepeatedCase, publicDebateSchema, type DailyCase, type HumanJuryVote } from '../../../src/lib/debate/contracts';
 const newDebate = (...args: Parameters<typeof newCurrentDebate>) => ({ ...newCurrentDebate(...args), protocol: 'villa-debate-v5' });
 
 describe('continuous conversation protocol', () => {
@@ -131,11 +134,62 @@ describe('daily debate protocol', () => {
     expect(good.day.posts).toHaveLength(7);expect(good.day.attempts[task.id]).toBe(2);
     expect(applyDailyResult(good.day,task,successful(payloadFor(day,task)),[],90_000).day).toBe(good.day);
   });
-  it('holds a repeatedly failing turn and does not spin on authentication errors', () => {
-    let day=newDebate('2026-09-09','gemini-3.5-flash-lite',0);const task=nextDailyTask(day,[])!;
-    for(let i=0;i<3;i++)day=applyDailyResult(day,task,unknownResult(day.model),[],i*100_000).day;
-    expect(day.status).toBe('held');expect(nextDailyTask(day,[])).toBeNull();expect(day.attempts[task.id]).toBe(3);
-    const fresh=newDebate(day.date,day.model,0);expect(applyDailyResult(fresh,nextDailyTask(fresh,[])!,{...unknownResult(day.model),code:'authentication'},[],1).day.status).toBe('held');
+  it('holds a repeatedly failing turn with exponential backoff for transient errors and does not spin on authentication errors', () => {
+    // Content/validation failures hold after 3 attempts with fast 30s * attempt retry.
+    let contentDay = newCurrentDebate('2026-09-20', 'gemini-3.5-flash-lite', 0);
+    const contentTask = nextDailyTask(contentDay, [])!;
+    const contentDelays: number[] = [];
+    for (let i = 0; i < 3; i++) {
+      const now = (i + 1) * 10_000;
+      contentDay = applyDailyResult(contentDay, contentTask, successful({ candidates: [] }), [], now).day;
+      if (i < 2) {
+        expect(contentDay.status).toBe('delayed');
+        contentDelays.push(contentDay.nextAttemptAt! - now);
+      }
+    }
+    expect(contentDelays).toEqual([30_000, 60_000]);
+    expect(contentDay.status).toBe('held');
+    expect(contentDay.heldReason).toBe('attempt_limit');
+    expect(contentDay.nextAttemptAt).toBeNull();
+    expect(contentDay.attempts[contentTask.id]).toBe(3);
+    expect(nextDailyTask(contentDay, [])).toBeNull();
+
+    // Transient provider/timeout failures retry up to 5 attempts with 3m, 12m, 35m, 90m backoff.
+    let transientDay = newCurrentDebate('2026-09-20', 'gemini-3.5-flash-lite', 0);
+    const transientTask = nextDailyTask(transientDay, [])!;
+    const transientDelays: number[] = [];
+    for (let i = 0; i < 5; i++) {
+      const now = (i + 1) * 10_000;
+      const err = i % 2 === 0 ? { ...unknownResult(transientDay.model), code: 'provider_error' as const } : unknownResult(transientDay.model);
+      transientDay = applyDailyResult(transientDay, transientTask, err, [], now).day;
+      if (i < 4) {
+        expect(transientDay.status).toBe('delayed');
+        transientDelays.push(transientDay.nextAttemptAt! - now);
+      }
+    }
+    expect(transientDelays).toEqual([180_000, 720_000, 2_100_000, 5_400_000]);
+    expect(transientDay.status).toBe('held');
+    expect(transientDay.heldReason).toBe('attempt_limit');
+    expect(transientDay.nextAttemptAt).toBeNull();
+    expect(transientDay.attempts[transientTask.id]).toBe(5);
+    expect(nextDailyTask(transientDay, [])).toBeNull();
+    expect(dailyRecordSchema.parse(transientDay).attempts[transientTask.id]).toBe(5);
+
+    // Larger Retry-After headers are respected, while smaller ones do not shorten the backoff.
+    const retryBase = newCurrentDebate('2026-09-20', 'gemini-3.5-flash-lite', 0);
+    const retryTask = nextDailyTask(retryBase, [])!;
+    expect(applyDailyResult(retryBase, retryTask, { ...unknownResult(retryBase.model), code: 'provider_error', retryAfterMs: 300_000 }, [], 1_000).day.nextAttemptAt).toBe(301_000);
+    expect(applyDailyResult(retryBase, retryTask, { ...unknownResult(retryBase.model), code: 'provider_error', retryAfterMs: 60_000 }, [], 1_000).day.nextAttemptAt).toBe(181_000);
+    expect(applyDailyResult(retryBase, retryTask, { ...unknownResult(retryBase.model), code: 'rate_limited', retryAfterMs: null }, [], 1_000).day.nextAttemptAt).toBe(3_601_000);
+    expect(applyDailyResult(retryBase, retryTask, { ...unknownResult(retryBase.model), code: 'rate_limited', retryAfterMs: 10_000 }, [], 1_000).day.nextAttemptAt).toBe(31_000);
+
+    // Fatal authentication errors hold immediately on the first attempt.
+    const fresh = newDebate('2026-09-09', 'gemini-3.5-flash-lite', 0);
+    const authHeld = applyDailyResult(fresh, nextDailyTask(fresh, [])!, { ...unknownResult(fresh.model), code: 'authentication' }, [], 1).day;
+    expect(authHeld.status).toBe('held');
+    expect(authHeld.heldReason).toBe('authentication');
+    expect(authHeld.nextAttemptAt).toBeNull();
+    expect(Object.values(authHeld.attempts)).toEqual([1]);
   });
   it('allows one replacement draft, never publishes an editorial rejection', () => {
     let day=newDebate('2026-09-09','gemini-3.5-flash-lite',0);
@@ -235,5 +289,136 @@ describe('daily debate protocol', () => {
   });
   it('uses the Pacific quota reset through daylight saving transitions', () => {
     for(const date of ['2026-03-08T07:59:59Z','2026-11-01T06:59:59Z','2026-09-09T19:00:00Z']){ const now=Date.parse(date),next=nextQuotaDay(now);expect(quotaDate(next)).not.toBe(quotaDate(now));expect(quotaDate(next-1)).toBe(quotaDate(now));}
+  });
+  it('catches near-duplicate cases by token overlap while allowing distinct premises', () => {
+    const folkBallad: DailyCase = {
+      ...sampleCase,
+      title: 'The Festival Folk Ballad Translation',
+      question: 'What should Clara do about translating her family song for the festival?',
+    };
+    const dialectSong: DailyCase = {
+      ...sampleCase,
+      title: 'The Dialect Song Translation',
+      question: 'What should Mateo do about performing the family song in translation for the festival?',
+    };
+    expect(isRepeatedCase(dialectSong, folkBallad)).toBe(true);
+    expect(caseIssues(dialectSong, [folkBallad])).toContain('repeated_case');
+
+    const rescueCat: DailyCase = {
+      ...sampleCase,
+      title: 'The Free-Roaming Rescue Cat',
+      question: 'What should Priya do about letting her rescue cat roam outside?',
+    };
+    const catDilemma: DailyCase = {
+      ...sampleCase,
+      title: 'The Free-Roaming Cat Dilemma',
+      question: 'How should Jonas respond when neighbours ask him to keep his pet indoors?',
+    };
+    expect(isRepeatedCase(catDilemma, rescueCat)).toBe(true);
+    expect(caseIssues(catDilemma, [rescueCat])).toContain('repeated_case');
+
+    const distinct: DailyCase = {
+      ...sampleCase,
+      title: 'The Lunar Telescope Budget',
+      question: 'What should Tariq propose for the lunar council budget?',
+    };
+    expect(isRepeatedCase(distinct, folkBallad)).toBe(false);
+    expect(isRepeatedCase(distinct, rescueCat)).toBe(false);
+    expect(caseIssues(distinct, [folkBallad, rescueCat])).not.toContain('repeated_case');
+  });
+  it('provides at least 7 distinct seeds per domain and rotates seeds with avoidNames and prompt guardrails', () => {
+    for (const domain of DAILY_DOMAINS) {
+      const seeds = CASE_SEEDS[domain];
+      expect(seeds.length, domain).toBeGreaterThanOrEqual(7);
+      expect(new Set(seeds).size, domain).toBe(seeds.length);
+      const first = rotatedSeeds(domain, '2026-09-20');
+      const nextCycle = rotatedSeeds(domain, '2026-10-02');
+      expect(first).toHaveLength(2);
+      expect(first[0]).not.toBe(first[1]);
+      expect(seeds).toContain(first[0]);
+      expect(seeds).toContain(first[1]);
+      expect(nextCycle.some(seed => first.includes(seed))).toBe(false);
+    }
+
+    const namedCases: DailyCase[] = [
+      { ...sampleCase, title: 'Case One', context: 'Clara wants to keep the print shop open on Monday. Her friend Tariq disagrees about Earth shipping.', question: 'What should Clara tell Tariq?' },
+      { ...sampleCase, title: 'Case Two', context: 'Elena runs a bakery with Sam. Her sister Maya wants to change the menu.', question: 'What should Elena decide with Sam and Maya?' },
+      { ...sampleCase, title: 'Case Three', context: 'Leo asked Nadia to lend him the boat on Sunday.', question: 'How should Nadia answer Leo?' },
+    ];
+    const history: DailyCase[] = [...Array.from({ length: 37 }, (_, i) => ({ ...sampleCase, title: `Archive Case ${i + 1}` })), ...namedCases];
+    const names = recentNames(history);
+    for (const expected of ['Clara', 'Maya', 'Leo', 'Sam', 'Elena', 'Tariq', 'Nadia']) expect(names).toContain(expected);
+    for (const nonName of ['Earth', 'Monday', 'Sunday', 'Sound', 'Nobody', 'What']) expect(names).not.toContain(nonName);
+
+    const date = '2026-09-20';
+    const domain = dailyBrief(date).domain;
+    const draft = draftPrompt(date, 'gemini-3.5-flash-lite', history, []);
+    const draftUser = JSON.parse(draft.user) as { optionalInspiration: string[]; avoidNames: string[]; avoidRecent: Array<{ title: string; tension: string; question: string; context?: string }> };
+    expect(draftUser.optionalInspiration).toEqual(rotatedSeeds(domain, date));
+    expect(draftUser.avoidNames).toEqual(names);
+    expect(draftUser.avoidRecent).toHaveLength(36);
+    expect(draftUser.avoidRecent[0]).not.toHaveProperty('context');
+    expect(draftUser.avoidRecent.at(-1)?.title).toBe('Case Three');
+
+    const edit = editPrompt({ candidates: [sampleCase, sampleCase, sampleCase] }, 'gemini-3.5-flash-lite', history, date);
+    const editUser = JSON.parse(edit.user) as { optionalInspiration: string[]; avoidNames: string[]; recent: Array<{ title: string; tension: string; question: string }> };
+    expect(editUser.optionalInspiration).toEqual(rotatedSeeds(domain, date));
+    expect(editUser.avoidNames).toEqual(names);
+    expect(editUser.recent).toHaveLength(24);
+
+    const turn = conversationPrompt(sampleCase, 'D', 'gemini-3.5-flash-lite', []);
+    expect(turn.system).toContain("Never reuse stock catchphrases verbatim from your voice note (such as 'once the excitement fades' or 'let's talk it out').");
+    const hl = highlightsPrompt(sampleCase, 'gemini-3.5-flash-lite', completedConversation().posts);
+    expect(hl.system).toContain('Avoid defaulting to turns 1 and 2 unless they truly contain the sharpest shift in the discussion');
+  });
+  it('handles anonymous jury-vote HTTP routes with signed reader cookies and updated recommendation copy', async () => {
+    const emptyCounts = Object.fromEntries(CHARACTER_IDS.map(id => [id, 0])) as Record<CharacterId, number>;
+    let voteStatus: 'ok' | 'not_ready' | 'rate_limited' = 'ok';
+    let currentPick: CharacterId | null = null;
+    const mockStub = {
+      async getJuryVote(id: string): Promise<HumanJuryVote | null> {
+        if (id === '2026-01-01') return null;
+        return { myPick: currentPick, counts: { ...emptyCounts, ...(currentPick ? { [currentPick]: 1 } : {}) }, total: currentPick ? 1 : 0 };
+      },
+      async setJuryVote(_id: string, _reader: string, pick: CharacterId | null): Promise<HumanJuryVote | { error: string }> {
+        if (voteStatus !== 'ok') return { error: voteStatus };
+        currentPick = pick;
+        return { myPick: currentPick, counts: { ...emptyCounts, ...(currentPick ? { [currentPick]: 1 } : {}) }, total: currentPick ? 1 : 0 };
+      },
+      async vote() { return { error: 'not_ready' }; },
+    };
+    const mockEnv = { ADMIN_TOKEN: 'test-jury-secret', DEBATE_FORUM: { getByName: () => mockStub } } as unknown as Env;
+
+    expect((await debateHttp(new Request('https://forum.test/v1/debates/2026-01-01/jury-vote'), mockEnv))?.status).toBe(404);
+    const get = await debateHttp(new Request('https://forum.test/v1/debates/2026-09-20/jury-vote'), mockEnv);
+    expect(get?.status).toBe(200);
+    expect(get?.headers.get('cache-control')).toBe('private, no-store');
+    const cookie = get!.headers.get('set-cookie')!.split(';')[0]!;
+    expect(get!.headers.get('set-cookie')).toContain('__Host-villa-reader=');
+    expect(get!.headers.get('set-cookie')).toContain('HttpOnly');
+
+    const put = (path: string, body: unknown, origin = 'https://forum.test', cookieValue = cookie) =>
+      debateHttp(new Request('https://forum.test' + path, { method: 'PUT', headers: { origin, cookie: cookieValue, 'content-type': 'application/json' }, body: JSON.stringify(body) }), mockEnv);
+    expect((await put('/v1/debates/2026-09-20/jury-vote', { pick: 'B' }, 'https://evil.test'))?.status).toBe(403);
+    expect((await put('/v1/debates/2026-09-20/jury-vote', { pick: 'B' }, 'https://forum.test', cookie + 'a'))?.status).toBe(409);
+    expect((await put('/v1/debates/2026-09-20/jury-vote', { pick: 'Z' }))?.status).toBe(400);
+
+    const accepted = await put('/v1/debates/2026-09-20/jury-vote', { pick: 'B' });
+    expect(accepted?.status).toBe(200);
+    expect(accepted?.headers.get('cache-control')).toBe('private, no-store');
+    expect(await accepted!.json()).toMatchObject({ myPick: 'B', total: 1 });
+
+    const retracted = await put('/v1/debates/2026-09-20/jury-vote', { pick: null });
+    expect(retracted?.status).toBe(200);
+    expect(await retracted!.json()).toMatchObject({ myPick: null, total: 0 });
+
+    voteStatus = 'not_ready';
+    expect((await put('/v1/debates/2026-09-20/jury-vote', { pick: 'A' }))?.status).toBe(409);
+    voteStatus = 'rate_limited';
+    expect((await put('/v1/debates/2026-09-20/jury-vote', { pick: 'A' }))?.status).toBe(429);
+
+    const recNotReady = await put('/v1/debates/2026-09-20/recommendation', { recommended: true });
+    expect(recNotReady?.status).toBe(409);
+    expect(await recNotReady!.json()).toMatchObject({ error: { code: 'not_ready', message: 'Recommendations open once the debate is complete.' } });
   });
 });
